@@ -6450,9 +6450,17 @@ void app_wifi_set_credentials(const char *ssid, const char *password, bool hidde
 bool app_wifi_choose(const char *ssid) {
     wifi_known_list_t *list = wifi_known_snapshot();
     int at = list ? find_saved_network(list, ssid) : -1;
-    bool ok = at == 0
-              || (at > 0 && wifi_known_remember(ssid, list->nets[at].password, list->nets[at].auth, -1));
-    wifi_known_drop(list);
+    // One of a kind this build can't join (OWE without its support) stays where it is: the join it's moved first for
+    // would leave the network in use for one the driver refuses.
+    bool joins = at >= 0 && wifi_mgr_joins(list->nets[at].auth);
+    bool ok = joins && (at == 0 || wifi_known_remember(ssid, list->nets[at].password, list->nets[at].auth, -1));
+    if (joins && !ok) {
+        // A move that failed part way (the first network's proxy not written, say) may have changed the list, its
+        // proxy gone with it: put back as it was.
+        if (!wifi_known_put_back(list)) ESP_LOGW(TAG, "couldn't put the saved wifi networks back as they were");
+    } else {
+        wifi_known_drop(list);
+    }
     if (!ok) {
         ESP_LOGW(TAG, "a saved wifi network can't be joined as it's saved");
         return false;

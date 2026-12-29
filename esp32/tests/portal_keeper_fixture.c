@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Run the production Wi-Fi keeper (muse_glue.c) through a phone setup that follows a keyboard join that never
-// joined, with NVS, the radio and the portal faked. argv[1]: the case.
+// joined, and through saved networks that can't be read, with NVS, the radio and the portal faked. argv[1]: the case.
 #include <assert.h>
 #include <setjmp.h>
 #include <stdbool.h>
@@ -44,6 +44,7 @@ typedef struct { char ssid[MUSE_SSID_MAX + 1]; bool hidden, forgotten; network_p
 typedef struct { struct { char ssid[33]; bool hidden; network_proxy_config_t proxy; } nets[1]; } wifi_known_list_t;
 enum { APP_WIFI_JOINED, APP_WIFI_NOT_NEARBY, APP_WIFI_FAILED, APP_WIFI_BUSY };
 typedef int app_wifi_join_t;
+typedef enum { CONFIG_KEY_LOOKUP_ERROR = -1, CONFIG_KEY_NOT_FOUND = 0, CONFIG_KEY_FOUND = 1 } config_key_lookup_t;
 
 static int s_lock, s_ready;
 static char s_ssid[MUSE_SSID_MAX + 1], s_pass[MUSE_PASS_MAX + 1], s_want[MUSE_SSID_MAX + 1], s_fail[40];
@@ -57,6 +58,8 @@ static muse_wifi_ap_t s_aps[1];
 // NVS's first saved network, the radio, and what the keeper did.
 static char nvs_ssid[33] = "Home", nvs_pass[65] = "home-pass";
 static bool connected = true, portal_asked;
+static bool ssid_unreadable;   // the first network's name is there, but its read fails
+static int scenario;           // argv[1]
 static muse_portal_state_t portal_result;
 static int disconnects, joins, portal_runs;
 static int64_t now_us;
@@ -64,10 +67,22 @@ static jmp_buf done;
 
 static void xEventGroupWaitBits(int a, int b, int c, int d, int e) { (void)a; (void)b; (void)c; (void)d; (void)e; }
 static bool config_get_str(const char *key, char *out, size_t cap) {
+    if (!strcmp(key, "ssid") && (ssid_unreadable || !nvs_ssid[0])) return false;
     strlcpy(out, !strcmp(key, "ssid") ? nvs_ssid : nvs_pass, cap);
     return true;
 }
-static int wifi_known_load(wifi_known_list_t *list) { (void)list; return -1; }   // the list itself: not this test's
+static config_key_lookup_t config_key_lookup(const char *key) {
+    if (strcmp(key, "ssid")) return CONFIG_KEY_FOUND;
+    return ssid_unreadable ? CONFIG_KEY_LOOKUP_ERROR : nvs_ssid[0] ? CONFIG_KEY_FOUND : CONFIG_KEY_NOT_FOUND;
+}
+// The list itself: not the phone setup's test. In the others, read whole (the first network's own name aside).
+static int wifi_known_load(wifi_known_list_t *list) {
+    if (scenario < 2) return -1;
+    if (!nvs_ssid[0]) return 0;
+    memset(list, 0, sizeof(*list));
+    strlcpy(list->nets[0].ssid, nvs_ssid, sizeof(list->nets[0].ssid));
+    return 1;
+}
 static void wifi_known_wipe(wifi_known_list_t *list) { memset(list, 0, sizeof(*list)); }
 static void network_proxy_wipe(void *p, size_t n) { memset(p, 0, n); }
 static bool config_is_provisioned(void) { return true; }
@@ -119,7 +134,8 @@ muse_portal_state_t muse_portal_run(bool busy, int timeout_ms) {
     return portal_result;
 }
 
-static void keeper_kick(uint32_t bits) { (void)bits; }
+static uint32_t kicked;
+static void keeper_kick(uint32_t bits) { kicked |= bits; }
 static void xTaskNotifyWait(int a, unsigned b, uint32_t *pending, int wait);
 #include "keeper_under_test.c"
 
@@ -128,12 +144,31 @@ static int step;
 static void xTaskNotifyWait(int a, unsigned b, uint32_t *pending, int wait) {
     (void)a; (void)b; (void)wait;
     now_us += 100LL * 1000 * 1000;   // past any retry backoff
-    *pending = 0;
+    *pending = kicked;
+    kicked = 0;
+    if (scenario >= 2) {
+        if (step++ > 0) longjmp(done, 1);
+        assert(connected && s_saved_count == 1 && !strcmp(s_ssid, "Home"));
+        if (scenario == 2) {   // the network in use tapped (Settings > Wi-Fi) as its saved name's read fails
+            ssid_unreadable = true;
+            op_wifi_join("Home");
+            *pending |= kicked;
+            kicked = 0;
+        } else if (scenario == 3) {   // Link may have changed the saved networks; the name's read fails
+            ssid_unreadable = true;
+            *pending |= KEEP_RELOAD;
+        } else {   // Link forgot them all: none saved
+            nvs_ssid[0] = nvs_pass[0] = '\0';
+            *pending |= KEEP_RELOAD;
+        }
+        return;
+    }
     switch (step++) {
     case 0:   // connected to Home; the keyboard picks Cafe, whose password is wrong
         assert(connected && disconnects == 0);
         op_wifi_set("Cafe", "wrong-pass");
         *pending = KEEP_SAVE | KEEP_WIFI;
+        kicked = 0;
         break;
     case 1:   // saved and left Home to join it
         assert(!strcmp(nvs_ssid, "Cafe") && !connected && disconnects == 1);
@@ -152,8 +187,20 @@ static void xTaskNotifyWait(int a, unsigned b, uint32_t *pending, int wait) {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    portal_result = atoi(argv[1]) ? PORTAL_FAILED : PORTAL_SAVED;
+    scenario = atoi(argv[1]);
+    portal_result = scenario ? PORTAL_FAILED : PORTAL_SAVED;
     if (!setjmp(done)) keeper_task(NULL);   // never returns: the script ends it
+    if (scenario >= 2) {
+        // A name that can't be read is never taken for none: the network in use stays, and so does its copy. None
+        // saved still leaves Wi-Fi.
+        bool kept = scenario != 4;
+        if (kept ? !connected || disconnects || strcmp(s_ssid, "Home") : connected || disconnects != 1 || s_ssid[0]) {
+            fprintf(stderr, "case %d: connected=%d disconnects=%d first=\"%s\"\n", scenario, connected, disconnects,
+                    s_ssid);
+            return 1;
+        }
+        return 0;
+    }
     assert(portal_runs == 1);
     if (portal_result == PORTAL_SAVED) {
         // The phone's network stays: no rejoin, no other saved network looked for, and the old failure cleared.

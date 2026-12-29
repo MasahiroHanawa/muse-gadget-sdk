@@ -21,6 +21,7 @@
 
 #include "cJSON.h"
 #include "config_store.h"
+#include "esp_log.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
 #include "wifi_known.h"
@@ -54,6 +55,7 @@ static int s_locked;
 static int s_commit_budget = -1;   // commits left before the power goes (-1: never)
 static const char *s_unreadable;   // a key whose value can't be read
 static const char *s_unerasable;   // a key whose erase fails
+static const char *s_unwritable;   // a key whose write fails
 
 // ---- Fakes ------------------------------------------------------------------
 
@@ -113,6 +115,7 @@ static void fake_reset(void) {
     s_commit_budget = -1;
     s_unreadable = NULL;
     s_unerasable = NULL;
+    s_unwritable = NULL;
     CHECK(config_resume_owner_reset(), "fresh device boot");
 }
 
@@ -160,6 +163,7 @@ esp_err_t nvs_get_str(nvs_handle_t handle, const char *key, char *out_value,
 
 esp_err_t nvs_set_str(nvs_handle_t handle, const char *key, const char *value) {
     (void)handle;
+    if (s_unwritable && !strcmp(key, s_unwritable)) return ESP_FAIL;
     s_pending_set = true;
     snprintf(s_pending_key, sizeof(s_pending_key), "%s", key);
     snprintf(s_pending_value, sizeof(s_pending_value), "%s", value);
@@ -1336,8 +1340,55 @@ static void test_trial_owed_and_joins(void) {
     CHECK(config_resume_owner_reset(), "reboot after the reset");
 }
 
+// app.c's app_wifi_choose() (Settings > Wi-Fi, a saved network tapped), on these saved networks.
+static const char *TAG = "app";
+static bool s_no_owe;   // a build without OWE station support
+static bool wifi_mgr_joins(wifi_known_auth_t auth) {
+    return auth == WIFI_KNOWN_AUTH_OPEN || auth == WIFI_KNOWN_AUTH_PSK || auth == WIFI_KNOWN_AUTH_SAE
+           || (auth == WIFI_KNOWN_AUTH_OWE && !s_no_owe);
+}
+#include "app_wifi_choose_under_test.c"
+
+// A network chosen to join moves first whole or not at all: one whose move
+// isn't stored keeps its proxy and its place.
+static void test_a_choice_moves_whole_or_not_at_all(void) {
+    network_proxy_config_t proxy = {.type = NETWORK_PROXY_HTTP, .host = "proxy.example",
+                                     .port = 3128, .username = "agent", .password = "secret"};
+    network_proxy_config_t out;
+    fake_reset();
+    remember("Office", "wifi1", 0);
+    CHECK(wifi_known_set_proxy("Office", &proxy), "proxy");
+    remember("Home", "home-pass", 0);
+    s_unwritable = "wifi_proxy";   // Office's proxy can't be written as the first network's
+    CHECK(!app_wifi_choose("Office"), "the move isn't stored");
+    s_unwritable = NULL;
+    CHECK(wifi_known_get_proxy("Office", &out) && out.type == NETWORK_PROXY_HTTP && out.port == 3128
+          && !strcmp(out.host, "proxy.example") && !strcmp(out.password, "secret"), "Office keeps its proxy");
+    expect_order((const char *[]){"Home", "Office"}, 2);
+    CHECK(joinable("Home") && joinable("Office"), "both still joinable");
+    CHECK(app_wifi_choose("Office"), "chosen once it can be stored");
+    expect_order((const char *[]){"Office", "Home"}, 2);
+    CHECK(wifi_known_get_proxy("Office", &out) && out.port == 3128, "moved with its proxy");
+}
+
+// A network of a kind this build can't join (OWE without its support) is
+// never moved first for a join the driver refuses.
+static void test_a_network_this_build_cant_join_isnt_chosen(void) {
+    fake_reset();
+    remember_as("Cafe", "", WIFI_KNOWN_AUTH_OWE, 0);
+    remember("Home", "home-pass", 0);
+    s_no_owe = true;
+    CHECK(!app_wifi_choose("Cafe"), "OWE on a build that can't join it: refused");
+    expect_order((const char *[]){"Home", "Cafe"}, 2);
+    s_no_owe = false;
+    CHECK(app_wifi_choose("Cafe"), "OWE where it joins: chosen");
+    expect_order((const char *[]){"Cafe", "Home"}, 2);
+}
+
 int main(void) {
     wifi_known_init();
+    test_a_choice_moves_whole_or_not_at_all();
+    test_a_network_this_build_cant_join_isnt_chosen();
     test_power_cut_never_pairs_a_proxy_with_an_open_network();
     test_power_cut_putting_back_never_pairs_the_wrong_proxy();
     test_a_failed_proxy_erase_stops_the_password();

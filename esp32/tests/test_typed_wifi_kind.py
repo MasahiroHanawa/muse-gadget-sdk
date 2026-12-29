@@ -126,6 +126,15 @@ static __attribute__((unused)) wifi_known_list_t *wifi_known_snapshot(void) {
 static __attribute__((unused)) void wifi_known_drop(wifi_known_list_t *list) {
     if (list) { wifi_known_wipe(list); free(list); }
 }
+static __attribute__((unused)) bool wifi_known_put_back(wifi_known_list_t *list) {
+    wifi_known_drop(list);
+    return true;
+}
+static bool g_no_owe;   /* this build can't join OWE networks (CONFIG_ESP_WIFI_ENABLE_WPA3_OWE_STA off) */
+static __attribute__((unused)) bool wifi_mgr_joins(wifi_known_auth_t auth) {
+    return auth == WIFI_KNOWN_AUTH_OPEN || auth == WIFI_KNOWN_AUTH_PSK || auth == WIFI_KNOWN_AUTH_SAE
+           || (auth == WIFI_KNOWN_AUTH_OWE && !g_no_owe);
+}
 static void mbedtls_platform_zeroize(void *p, size_t n) { memset(p, 0, n); }
 static int g_trial_ends;   /* a person's change ends a Wi-Fi trial */
 static bool wifi_known_trial_end(void) { g_trial_ends++; return true; }
@@ -249,7 +258,18 @@ int main(void) {
     g_partial = true;
     EXPECT(!app_wifi_choose("net"), "a password that can't be read: refused");
     g_partial = false;
+    // Saved as OWE on a build that can't join one: refused before it moves, so the network in use stays.
+    g_was = WIFI_KNOWN_AUTH_OWE;
+    g_was_pass = "";
+    g_no_owe = true;
+    EXPECT(!app_wifi_choose("net") && !app_wifi_choose("first"), "a kind this build can't join: refused");
     EXPECT(g_saved == (wifi_known_auth_t)-1 && g_trial_ends == 0, "refused: nothing written");
+    g_no_owe = false;
+    EXPECT(app_wifi_choose("net") && g_saved == WIFI_KNOWN_AUTH_OWE && g_trial_ends == 1, "OWE where it joins: chosen");
+    g_saved = (wifi_known_auth_t)-1;
+    g_trial_ends = 0;
+    g_was_pass = "saved-secret";
+    g_was = WIFI_KNOWN_AUTH_SAE;
     // A setup's network: not hidden where the access point joined broadcasts
     // its name; else whether it's hidden isn't known (asked for by name until
     // a scan shows it), never saved hidden on one miss, nor visible because
