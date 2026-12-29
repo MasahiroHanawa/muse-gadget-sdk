@@ -132,7 +132,8 @@ class PortalTest(unittest.TestCase):
         self.run_keeper(((0, "joined and saved"), (1, "not joined")))
 
     def test_saved_network_that_cant_be_read_keeps_the_connection(self):
-        self.run_keeper(((2, "the network in use tapped"), (3, "reloaded"), (4, "none saved: Wi-Fi leaves")))
+        self.run_keeper(((2, "the network in use tapped"), (3, "reloaded"), (4, "none saved: Wi-Fi leaves"),
+                         (5, "a fallback joined at boot, the first's password unreadable")))
 
     def test_join_arms_once_on_the_panel_for_a_finger_only(self):
         folder = self.exe.parent

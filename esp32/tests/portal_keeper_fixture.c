@@ -59,6 +59,8 @@ static muse_wifi_ap_t s_aps[1];
 static char nvs_ssid[33] = "Home", nvs_pass[65] = "home-pass";
 static bool connected = true, portal_asked;
 static bool ssid_unreadable;   // the first network's name is there, but its read fails
+static bool pass_unreadable;   // its password is there, but its read fails
+static char ap_ssid[33];       // the network joined, when not the first saved one
 static int scenario;           // argv[1]
 static muse_portal_state_t portal_result;
 static int disconnects, joins, portal_runs;
@@ -68,11 +70,12 @@ static jmp_buf done;
 static void xEventGroupWaitBits(int a, int b, int c, int d, int e) { (void)a; (void)b; (void)c; (void)d; (void)e; }
 static bool config_get_str(const char *key, char *out, size_t cap) {
     if (!strcmp(key, "ssid") && (ssid_unreadable || !nvs_ssid[0])) return false;
+    if (strcmp(key, "ssid") && pass_unreadable) return false;
     strlcpy(out, !strcmp(key, "ssid") ? nvs_ssid : nvs_pass, cap);
     return true;
 }
 static config_key_lookup_t config_key_lookup(const char *key) {
-    if (strcmp(key, "ssid")) return CONFIG_KEY_FOUND;
+    if (strcmp(key, "ssid")) return pass_unreadable ? CONFIG_KEY_LOOKUP_ERROR : CONFIG_KEY_FOUND;
     return ssid_unreadable ? CONFIG_KEY_LOOKUP_ERROR : nvs_ssid[0] ? CONFIG_KEY_FOUND : CONFIG_KEY_NOT_FOUND;
 }
 // The list itself: not the phone setup's test. In the others, read whole (the first network's own name aside).
@@ -103,7 +106,7 @@ static bool app_wifi_choose(const char *ssid) { (void)ssid; return true; }
 static bool app_wifi_forget(const char *ssid) { (void)ssid; return true; }
 static bool wifi_mgr_cached_scan_has(const char *ssid) { (void)ssid; return false; }
 static int esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap) {
-    strlcpy((char *)ap->ssid, nvs_ssid, sizeof(ap->ssid));
+    strlcpy((char *)ap->ssid, ap_ssid[0] ? ap_ssid : nvs_ssid, sizeof(ap->ssid));
     return ESP_OK;
 }
 static bool wifi_mgr_is_connected(void) { return connected; }
@@ -146,6 +149,10 @@ static void xTaskNotifyWait(int a, unsigned b, uint32_t *pending, int wait) {
     now_us += 100LL * 1000 * 1000;   // past any retry backoff
     *pending = kicked;
     kicked = 0;
+    if (scenario == 5) {   // a pass more after boot (main), then done
+        if (step++ > 0) longjmp(done, 1);
+        return;
+    }
     if (scenario >= 2) {
         if (step++ > 0) longjmp(done, 1);
         assert(connected && s_saved_count == 1 && !strcmp(s_ssid, "Home"));
@@ -189,10 +196,15 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     scenario = atoi(argv[1]);
     portal_result = scenario ? PORTAL_FAILED : PORTAL_SAVED;
+    if (scenario == 5) {
+        // At boot: Home first, its password unreadable, so Link joined Office, the next saved network in range.
+        pass_unreadable = true;
+        strlcpy(ap_ssid, "Office", sizeof(ap_ssid));
+    }
     if (!setjmp(done)) keeper_task(NULL);   // never returns: the script ends it
     if (scenario >= 2) {
-        // A name that can't be read is never taken for none: the network in use stays, and so does its copy. None
-        // saved still leaves Wi-Fi.
+        // A name that can't be read is never taken for none: the network in use stays, and so does its copy; a name
+        // read with its password unreadable is taken, the network joined staying. None saved still leaves Wi-Fi.
         bool kept = scenario != 4;
         if (kept ? !connected || disconnects || strcmp(s_ssid, "Home") : connected || disconnects != 1 || s_ssid[0]) {
             fprintf(stderr, "case %d: connected=%d disconnects=%d first=\"%s\"\n", scenario, connected, disconnects,

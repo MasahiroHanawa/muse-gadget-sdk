@@ -6455,8 +6455,8 @@ bool app_wifi_choose(const char *ssid) {
     bool joins = at >= 0 && wifi_mgr_joins(list->nets[at].auth);
     bool ok = joins && (at == 0 || wifi_known_remember(ssid, list->nets[at].password, list->nets[at].auth, -1));
     if (joins && !ok) {
-        // A move that failed part way (the first network's proxy not written, say) may have changed the list, its
-        // proxy gone with it: put back as it was.
+        // A move that failed part way (the first network's proxy not written, say) may have changed the order: put
+        // back as it was.
         if (!wifi_known_put_back(list)) ESP_LOGW(TAG, "couldn't put the saved wifi networks back as they were");
     } else {
         wifi_known_drop(list);

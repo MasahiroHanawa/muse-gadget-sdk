@@ -172,16 +172,17 @@ static void keeper_kick(uint32_t bits) {
 }
 
 // Refreshes the copies from NVS, unless Muse's changes aren't written yet.
-// Returns true if the first network changed. A first network that's there
-// but can't be read keeps its copy: taken for none, it would leave the
-// network in use (no saved network: Wi-Fi stops).
+// Returns true if the first network changed. A first network whose name is
+// there but can't be read keeps its copy, password and all: taken for none,
+// it would leave the network in use (no saved network: Wi-Fi stops). A
+// password that can't be read is none known, never the copy's, which may be
+// another network's.
 static bool load_creds(void) {
     char ssid[MUSE_SSID_MAX + 1] = {0};
     char pass[MUSE_PASS_MAX + 1] = {0};
     bool ssid_read = config_get_str("ssid", ssid, sizeof(ssid)) || config_key_lookup("ssid") == CONFIG_KEY_NOT_FOUND;
-    bool pass_read = config_get_str("password", pass, sizeof(pass))
-                     || config_key_lookup("password") == CONFIG_KEY_NOT_FOUND;
-    if (!ssid_read || !pass_read) ESP_LOGW(TAG, "the first saved wifi network can't be read; keeping its copy");
+    if (!config_get_str("password", pass, sizeof(pass))) pass[0] = '\0';
+    if (!ssid_read) ESP_LOGW(TAG, "the first saved wifi network's name can't be read; keeping its copy");
     saved_net_t *saved = malloc(sizeof(s_saved));
     int n = -1;
     wifi_known_list_t *list = malloc(sizeof(*list));
@@ -198,7 +199,7 @@ static bool load_creds(void) {
     bool changed = false;
     portENTER_CRITICAL(&s_lock);
     if (!s_editing) {
-        if (ssid_read && pass_read && (strcmp(ssid, s_ssid) != 0 || strcmp(pass, s_pass) != 0)) {
+        if (ssid_read && (strcmp(ssid, s_ssid) != 0 || strcmp(pass, s_pass) != 0)) {
             strlcpy(s_ssid, ssid, sizeof(s_ssid));
             strlcpy(s_pass, pass, sizeof(s_pass));
             s_creds_gen++;
