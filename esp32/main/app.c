@@ -66,6 +66,9 @@
 #include "device_key.h"
 #include "wifi_mgr.h"
 #include "wifi_known.h"
+#if CONFIG_MUSE_WALK_TEST
+#include "walk_log.h"
+#endif
 #include "network_proxy_tls.h"
 #include "customer_product_info.h"
 #include "ble_coex.h"
@@ -1214,6 +1217,9 @@ static bool forget_owner_live(bool keep_phone) {
 #endif
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
     mg_glue_owner_forget();
+#endif
+#if CONFIG_MUSE_WALK_TEST
+    walk_log_clear();   // names their networks and calls
 #endif
     return bonds && history;
 }

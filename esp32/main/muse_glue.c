@@ -69,7 +69,9 @@
 #include "network_proxy_tls.h"
 #include "wifi_mgr.h"
 #include "wifi_roam.h"
+#if CONFIG_MUSE_WALK_TEST
 #include "walk_log.h"
+#endif
 
 #include "muse_ble.h"
 #include "muse_board.h"
@@ -1111,8 +1113,10 @@ static bool console_line(const char *line) {
 #endif
 
 void muse_glue_start(void) {
+#if CONFIG_MUSE_WALK_TEST
     walk_log_start();
-#if CONFIG_MUSE_REALTIME_VOICE
+#endif
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_GADGET_BLE_STANDALONE
     muse_voice_call_set_settle(call_settle);
 #endif
     // The user's way into SAFE (muse_bootguard.h): the board's SAFE key
@@ -1251,19 +1255,21 @@ static bool glue_console_command(const char *line) {
  * glue_console_command, and SAFE mode's USB console too (muse_input.c,
  * safe_console_line), since SAFE runs musegadgets BLE and Link. */
 static bool glue_link_console(const char *line) {
+#if CONFIG_MUSE_WALK_TEST
     // wifi.hop: a move between access points as a call makes one, back to the
     // one in use, to check that what runs over Wi-Fi goes on.
     if (!strcmp(line, "wifi.hop")) {
         atomic_store(&s_bench_hop, true);
         return true;
     }
-    // lan.audio=1|both|0, lan.audio?: Muse's voice to a browser (muse_lan_audio.h).
-    if (muse_lan_audio_console(line)) return true;
     // log.dump: what happened off the cable (walk_log.h).
     if (!strcmp(line, "log.dump")) {
         walk_log_dump();
         return true;
     }
+#endif
+    // lan.audio=1|both|0, lan.audio?: Muse's voice to a browser (muse_lan_audio.h).
+    if (muse_lan_audio_console(line)) return true;
 #if CONFIG_MUSE_GATT_DBHASH
     if (!strcmp(line, "gatt.dump")) {
         gatt_dbhash_dump();

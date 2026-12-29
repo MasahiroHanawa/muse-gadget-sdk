@@ -845,6 +845,19 @@ menu "Muse"
             cell (4300: a USB power-up stays dark until a key, an unplug or
             the 2 h limit). Never ship it.
 
+    config MUSE_WALK_TEST
+        bool "Keep a log to read after a walk, and wifi.hop (bench)"
+        depends on MUSE_ENABLED && SPIRAM && !MUSE_GADGET_BLE_STANDALONE
+        default n
+        help
+            For trying Wi-Fi roaming and calls away from the cable: the
+            newest 64 KB of log lines about Wi-Fi, calls and presses, kept
+            in PSRAM until a restart or a change of owner, which the USB
+            console's log.dump prints; and its wifi.hop, a move between
+            access points as a call makes one, back to the one in use. The
+            lines name networks, calls and errors. MUSE_WALK=1
+            tools/muse/board.sh turns it on.
+
     config MUSE_PERF
         bool "Log UI timing on mg.perf (bench)"
         depends on MUSE_ENABLED && !MUSE_UI_FREEINK

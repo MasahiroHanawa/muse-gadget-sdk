@@ -23,6 +23,7 @@
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -420,6 +421,79 @@ static void snapshot_status(void)
     }
 }
 
+#if CONFIG_MUSE_WALK_TEST
+/* Bench: one line for each sound heard, with how near the detector came to a wake, so a missed "Hey Muse" shows
+ * whether it scored low or was too quiet. Numbers only, never audio. Wake task only. */
+#define SOUND_OVER_DB 9.0f      /* over the room's floor */
+#define SOUND_TAIL_CHUNKS 25    /* 500 ms of quiet ends it */
+#define SOUND_MAX_CHUNKS 150    /* 3 s */
+#define SOUND_MIN_CHUNKS 8      /* 160 ms: shorter is a knock */
+
+static struct {
+    float probs[5];             /* the detector's window (ww_detector.h) */
+    unsigned at;
+    float peak, mean;           /* the highest since the sound began */
+    float floor_db, top_db;
+    int chunks, loud, quiet;    /* chunks 0: no sound now */
+    int clipped;
+} s_near = { .floor_db = -50.0f };
+
+static void near_score(void *ctx, float p)
+{
+    (void)ctx;
+    s_near.probs[s_near.at++ % 5] = p;
+    float sum = 0;
+    for (int i = 0; i < 5; i++) sum += s_near.probs[i];
+    if (p > s_near.peak) s_near.peak = p;
+    if (sum / 5 > s_near.mean) s_near.mean = sum / 5;
+}
+
+static void near_clear(void)
+{
+    float floor_db = s_near.floor_db;
+    memset(&s_near, 0, sizeof(s_near));
+    s_near.floor_db = floor_db;
+}
+
+static void near_chunk(const int16_t *pcm, bool woke)
+{
+    if (!s_applied_enabled || s_applied_playback || s_applied_ptt_turn) {
+        near_clear();
+        return;
+    }
+    float sq = 0;
+    int clipped = 0;
+    for (int i = 0; i < MUSE_AUDIO_CHUNK; i++) {
+        sq += (float)pcm[i] * pcm[i];
+        clipped += pcm[i] >= 32700 || pcm[i] <= -32700;
+    }
+    float db = 10.0f * log10f(sq / MUSE_AUDIO_CHUNK / (32768.0f * 32768.0f) + 1e-10f);
+    bool loud = db > s_near.floor_db + SOUND_OVER_DB;
+    s_near.floor_db += db < s_near.floor_db ? 0.1f * (db - s_near.floor_db) : 0.02f;   /* up 1 dB a second */
+    if (!s_near.chunks) {
+        if (!loud && !woke) {
+            s_near.peak = s_near.mean = 0;
+            return;
+        }
+        s_near.top_db = -100.0f;
+    }
+    s_near.chunks++;
+    s_near.loud += loud;
+    s_near.quiet = loud ? 0 : s_near.quiet + 1;
+    s_near.clipped += clipped;
+    if (db > s_near.top_db) s_near.top_db = db;
+    if (!woke && s_near.quiet < SOUND_TAIL_CHUNKS && s_near.chunks < SOUND_MAX_CHUNKS) {
+        return;
+    }
+    if (woke || s_near.loud >= SOUND_MIN_CHUNKS) {
+        ESP_LOGI(TAG, "sound: %s, mean %.2f, peak %.2f, %.0f dBFS over %.0f, %d ms, clipped %d", woke ? "WAKE" : "no wake",
+                 (double)s_near.mean, (double)s_near.peak, (double)s_near.top_db, (double)s_near.floor_db,
+                 s_near.loud * 20, s_near.clipped);
+    }
+    near_clear();
+}
+#endif
+
 static muse_wakeword_input_t next_input(const int16_t *pcm)
 {
     /* One suppression gate for the core: own-voice playback and a
@@ -434,6 +508,9 @@ static muse_wakeword_input_t next_input(const int16_t *pcm)
         .enabled = s_applied_enabled,
     };
     in.event = ww_runner_feed(s_runner, pcm, MUSE_AUDIO_CHUNK);
+#if CONFIG_MUSE_WALK_TEST
+    near_chunk(pcm, in.event == WW_EVENT_WAKE);
+#endif
     return in;
 }
 
@@ -534,6 +611,9 @@ esp_err_t muse_wakeword_init(QueueHandle_t queue)
     muse_wakeword_core_init(&s_core, &core_cfg);
     s_enabled = s_applied_enabled = muse_settings_wakeword_on();
     ww_runner_set_listening(s_runner, s_applied_enabled);
+#if CONFIG_MUSE_WALK_TEST
+    ww_runner_set_score_hook(s_runner, near_score, NULL);
+#endif
     if (xTaskCreatePinnedToCoreWithCaps(wake_task, "muse_wake", WAKE_TASK_STACK, NULL,
                                         WAKE_TASK_PRIO, NULL, MUSE_AUDIO_CORE,
                                         MUSE_BIG_CAPS) != pdPASS) {

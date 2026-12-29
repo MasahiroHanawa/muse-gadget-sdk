@@ -22,5 +22,7 @@
 
 #pragma once
 
+// CONFIG_MUSE_WALK_TEST only.
 void walk_log_start(void);
+void walk_log_clear(void);  // at a change of owner
 void walk_log_dump(void);   // to the console, between @log.begin and @log.end

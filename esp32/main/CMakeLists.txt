@@ -170,7 +170,10 @@ else()
 endif()
 
 if(CONFIG_MUSE_ENABLED)
-    list(APPEND GADGET_SRCS "muse_glue.c" "walk_log.c")
+    list(APPEND GADGET_SRCS "muse_glue.c")
+endif()
+if(CONFIG_MUSE_WALK_TEST)
+    list(APPEND GADGET_SRCS "walk_log.c")
 endif()
 
 # A product component can implement error_report.h in place of
