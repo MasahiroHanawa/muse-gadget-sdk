@@ -220,6 +220,24 @@ class LanAudio(unittest.TestCase):
         self.assertEqual(self.ask(once)[0], 403)          # a proof seen on the network, sent again
         self.assertEqual(self.say("listening"), 0)
 
+    def test_a_proof_works_once_however_many_follow(self) -> None:
+        key = self.start()
+        page = secrets.token_hex(16)
+        proofs = [self.proof(key, "h", page) for _ in range(12)]
+        for turn in proofs[:9], proofs[9:]:
+            self.assertEqual([self.ask(p)[0] for p in turn], [200] * len(turn))   # a new one always works
+            self.assertEqual([self.ask(p)[0] for p in proofs[:9]], [403] * 9)
+
+    def test_a_proof_works_after_weeks_without_one(self) -> None:
+        key = self.start()
+        page = secrets.token_hex(16)
+        for days in 0, 25, 30, 60:
+            self.say(f"later {days * 86400000}")
+            self.assertEqual(self.ask(self.proof(key, "h", page))[0], 200, days)
+        old = self.proof(key, "h", page)
+        self.say(f"later {1 << 32}")                      # the 32 bits it carries say now again
+        self.assertEqual(self.ask(old)[0], 403)
+
     def test_the_gadget_proves_itself_with_its_name(self) -> None:
         key = self.start()
         page, nonce = secrets.token_hex(16), self.ask("/n")[1]

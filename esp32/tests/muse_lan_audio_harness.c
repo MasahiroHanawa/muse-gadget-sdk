@@ -34,11 +34,12 @@ asm(".globl _binary_muse_lan_audio_html_end\n"
     ".set _binary_muse_lan_audio_html_end, _binary_muse_lan_audio_html_start + 6\n");
 
 /* ---- time, tasks ---- */
+static _Atomic int64_t s_later_ms;   /* the clock, moved on */
 int64_t esp_timer_get_time(void)
 {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
-    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000 + s_later_ms * 1000;
 }
 SemaphoreHandle_t xSemaphoreCreateMutex(void)
 {
@@ -230,6 +231,7 @@ int main(int argc, char **argv)
         line[strcspn(line, "\n")] = '\0';
         int n = 0, m = 0;
         char url[MUSE_LAN_AUDIO_URL_MAX] = "";
+        long long later;
         if (!strcmp(line, "init")) muse_lan_audio_init();
         else if (!strcmp(line, "on")) n = muse_lan_audio_set_on(true);
         else if (!strcmp(line, "off")) n = muse_lan_audio_set_on(false);
@@ -249,6 +251,7 @@ int main(int argc, char **argv)
         else if (!strcmp(line, "saved on")) n = s_on_saved;
         else if (!strcmp(line, "url")) n = muse_lan_audio_url(url, sizeof(url)) ? s_port : 0;
         else if (sscanf(line, "wifi %d", &n) == 1) s_wifi = n;
+        else if (sscanf(line, "later %lld", &later) == 1) s_later_ms += later;
         else if (sscanf(line, "nvs fails %d", &n) == 1) s_nvs_fails = n;
         else if (sscanf(line, "say %d %d", &n, &m) == 2) {   /* a chunk of one value, muted or not */
             int16_t pcm[320];

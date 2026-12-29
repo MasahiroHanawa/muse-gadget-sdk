@@ -318,30 +318,33 @@ static bool same(const char *a, const char *b, size_t n)
 }
 
 /* A nonce is the time it was made and a MAC of it under this boot's secret, so
- * nobody asking for many pushes out another's. One that worked works once. */
+ * nobody asking for many pushes out another's. One that worked works once. It
+ * carries the time's low 32 bits; the MAC is of all of it, which never wraps. */
 static uint8_t s_boot[32];
 static bool s_boot_set;
-static uint32_t s_nonce_last, s_nonce_used[8];
-static unsigned s_nonce_at;
+static int64_t s_nonce_last, s_nonce_used[8];
+static int64_t s_nonce_floor;   /* the newest one forgotten: none up to it works */
 
-static bool nonce_make(char out[KEY_CHARS + 1], uint32_t ms)
+static bool nonce_make(char out[KEY_CHARS + 1], int64_t ms)
 {
-    char at[9], tag[MAC_CHARS + 1];
-    snprintf(at, sizeof(at), "%08x", (unsigned)ms);
+    char at[17], tag[MAC_CHARS + 1];
+    snprintf(at, sizeof(at), "%016llx", (unsigned long long)ms);
     if (!mac(tag, s_boot, sizeof(s_boot), 'n', at, "")) {
         return false;
     }
-    snprintf(out, KEY_CHARS + 1, "%s%.24s", at, tag);
+    snprintf(out, KEY_CHARS + 1, "%s%.24s", at + 8, tag);
     return true;
 }
 
-static bool nonce_ok(const char *nonce, uint32_t now, uint32_t *ms)
+static bool nonce_ok(const char *nonce, int64_t now, int64_t *ms)
 {
     char at[9], want[KEY_CHARS + 1];
     snprintf(at, sizeof(at), "%.8s", nonce);
-    *ms = (uint32_t)strtoul(at, NULL, 16);
-    if (now + 1000 - *ms > NONCE_MS + 1000 || !nonce_make(want, *ms) || !same(nonce, want, KEY_CHARS)) {
-        return false;   /* (+ 1000: asks in one millisecond are numbered ahead of the clock) */
+    /* (+ 1000: asks in one millisecond are numbered ahead of the clock) */
+    uint32_t age = (uint32_t)(now + 1000) - (uint32_t)strtoul(at, NULL, 16);
+    *ms = now + 1000 - age;
+    if (age > NONCE_MS + 1000 || *ms <= s_nonce_floor || !nonce_make(want, *ms) || !same(nonce, want, KEY_CHARS)) {
+        return false;
     }
     for (size_t i = 0; i < sizeof(s_nonce_used) / sizeof(s_nonce_used[0]); i++) {
         if (s_nonce_used[i] == *ms) {
@@ -349,6 +352,19 @@ static bool nonce_ok(const char *nonce, uint32_t now, uint32_t *ms)
         }
     }
     return true;
+}
+
+/* It worked: in the oldest one's place, which the floor then keeps out. */
+static void nonce_use(int64_t ms)
+{
+    size_t oldest = 0;
+    for (size_t i = 1; i < sizeof(s_nonce_used) / sizeof(s_nonce_used[0]); i++) {
+        if (s_nonce_used[i] < s_nonce_used[oldest]) {
+            oldest = i;
+        }
+    }
+    s_nonce_floor = s_nonce_used[oldest];
+    s_nonce_used[oldest] = ms;
 }
 
 /* The gadget's name on whatever network it's on, up while the server is: its
@@ -444,12 +460,12 @@ static bool proved(asker_t *a, char what, char *nonce, char *key)
     memcpy(key, s_key, sizeof(s_key));
     unlock();
     char want[MAC_CHARS + 1];
-    uint32_t ms;
-    if (!key[0] || !nonce_ok(nonce, (uint32_t)(esp_timer_get_time() / 1000), &ms) ||
+    int64_t ms;
+    if (!key[0] || !nonce_ok(nonce, esp_timer_get_time() / 1000, &ms) ||
         !mac(want, key, KEY_CHARS, what, nonce, a->page) || !same(m, want, MAC_CHARS)) {
         return false;
     }
-    s_nonce_used[s_nonce_at++ % (sizeof(s_nonce_used) / sizeof(s_nonce_used[0]))] = ms;
+    nonce_use(ms);
     return true;
 }
 
@@ -474,8 +490,8 @@ static void decide(asker_t *a)
         a->body_len = (size_t)(muse_lan_audio_page_end - muse_lan_audio_page_start);
         answer(a, "200 OK", "text/html; charset=utf-8", "");
     } else if (!strncmp(q, "GET /n ", 7)) {
-        uint32_t ms = (uint32_t)(esp_timer_get_time() / 1000);
-        ms = (int32_t)(ms - s_nonce_last) > 0 ? ms : s_nonce_last + 1;
+        int64_t ms = esp_timer_get_time() / 1000;
+        ms = ms > s_nonce_last ? ms : s_nonce_last + 1;
         s_nonce_last = ms;
         bool ok = nonce_make(nonce, ms);
         answer(a, ok ? "200 OK" : "503 Service Unavailable", "text/plain", ok ? nonce : "");
