@@ -1171,19 +1171,14 @@ static wifi_move_t hop(const bssid_cache_entry_t *to) {
 }
 
 wifi_move_t wifi_mgr_move_keeping_link(void) {
-    static bool all;   // this look scans every channel
     wifi_ap_record_t ap;
     if (!wifi_mgr_is_connected() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return WIFI_MOVE_NONE;
     uint32_t known = atomic_load(&s_kept_channels);
-    // The channel in use alone says little: then all of them.
-    bool quick = !all && (known & ~(1u << ap.primary)) != 0;
+    // Never every channel: that takes the radio from the call for 2 s, on a link that is weak already. With no other
+    // channel heard yet, the three most networks use; the looks outside calls scan them all.
+    if (!(known & ~(1u << ap.primary))) known |= 1u << 1 | 1u << 6 | 1u << 11;
     bssid_cache_entry_t to;
-    if (!nearer_ap(quick ? known : 0, &to)) {
-        all = quick;
-        return WIFI_MOVE_NONE;
-    }
-    all = false;
-    return hop(&to);
+    return nearer_ap(known, &to) ? hop(&to) : WIFI_MOVE_NONE;
 }
 
 wifi_move_t wifi_mgr_hop_in_place(void) {

@@ -87,8 +87,8 @@ void wifi_mgr_log_signal(void);
 // in use worth moving to (wifi_roam.h). True: it's the cached one now, so
 // app_wifi_join_saved() goes straight to it.
 bool wifi_mgr_find_nearer_ap(void);
-// The same during a call: looks (briefly, on the channels the network was last
-// heard on, every other time on all) and moves at once, keeping the address
+// The same during a call: looks (briefly: only on the channels the network was
+// heard on, or 1, 6 and 11 while that's one) and moves at once, keeping the address
 // and every connection over it: a gap of a fraction of a second, no new join.
 // WIFI_MOVE_DROPPED: the move failed, the link is down and reconnecting as
 // after any drop. One caller, blocks for seconds.

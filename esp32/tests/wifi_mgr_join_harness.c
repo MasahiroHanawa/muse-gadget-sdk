@@ -415,9 +415,10 @@ static int by_rssi(const void *a, const void *b) {
     return ((const wifi_ap_record_t *)b)->rssi - ((const wifi_ap_record_t *)a)->rssi;
 }
 
-static int s_scans;
+static int s_scans, s_full_scans;   // full: every channel
 esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *sc, bool block) {
     s_scans++;
+    if (!sc->channel) s_full_scans++;
     s_scan_running = true;
     s_scan_cut = false;
     void (*during)(void) = s_during_scan;
@@ -1603,6 +1604,12 @@ int main(int argc, char **argv) {
         s_aps[near].channel = 1;
         s_aps[far].rssi = -84;
         int downs = s_netif_downs;
+        // Never a look at every channel: 2 s without the radio stall the call. Only the channel in use is known yet.
+        int full = s_full_scans, scans = s_scans;
+        s_aps[near].rssi = -84;
+        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE && on(far) && s_scans > scans);
+        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE && on(far));
+        s_aps[near].rssi = -55;
         CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DONE && on(near));
         CHECK(s_netif_downs == downs && wifi_mgr_is_connected());
         CHECK(!s_timer || !s_timer->running);
@@ -1612,14 +1619,14 @@ int main(int argc, char **argv) {
         s_aps[near].rssi = -84;
         s_aps[far].rssi = -50;
         s_refuse = 1;
-        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE || on(far));   // (a look may be a full one)
-        if (!on(far)) CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DONE);
+        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DONE);
         CHECK(on(far) && s_netif_downs == downs && wifi_mgr_is_connected());
         // One that never works is a drop like any other: down, and the reconnect takes it back.
         s_aps[far].rssi = -84;
         s_aps[near].rssi = -50;
         s_refuse = 3;
         CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DROPPED);
+        CHECK(s_full_scans == full);
         CHECK(s_netif_downs == downs + 1 && !wifi_mgr_is_connected() && s_timer->running);
         CHECK(timer_due() && wifi_mgr_is_connected() && s_netif_up);
         // A real drop still takes the interface down.
