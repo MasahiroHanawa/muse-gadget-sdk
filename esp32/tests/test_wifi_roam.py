@@ -62,7 +62,20 @@ int main(void) {
     /* Asleep it backs off to 5 minutes. */
     for (int i = 0; i < 9; i++) wifi_roam_none(&r, true, now);
     CHECK(r.next_us == now + 300 * S);
-    CHECK(wifi_roam_better(-84, -53) && !wifi_roam_better(-73, -66) && !wifi_roam_better(-90, -78));
+    CHECK(wifi_roam_better(-84, -53, false) && !wifi_roam_better(-73, -66, false) && !wifi_roam_better(-90, -78, false));
+    /* A smaller gain only during a call, on a link that weak, and never to a weak one. */
+    CHECK(wifi_roam_better(-76, -70, true) && !wifi_roam_better(-76, -70, false) && !wifi_roam_better(-76, -72, true));
+    CHECK(!wifi_roam_better(-75, -69, true) && wifi_roam_better(-75, -67, true) && !wifi_roam_better(-90, -78, true));
+    /* During a call: 2 s after a look that found none on a link that weak, else 5 s and three weak looks. */
+    now += 1000 * S;
+    wifi_roam_live_looked(&r, false, -76, now);
+    CHECK(!wifi_roam_due(&r, -80, false, now + 2 * S - 1) && wifi_roam_due(&r, -80, false, now + 2 * S));
+    int rssi[] = {-75, 0, -90};
+    for (int i = 0; i < 3; i++) {
+        wifi_roam_live_looked(&r, i == 2, rssi[i], now);
+        CHECK(r.weak == 0 && !wifi_roam_due(&r, -80, false, now + 3 * S) && !wifi_roam_due(&r, -80, false, now + 4 * S));
+        CHECK(!wifi_roam_due(&r, -80, false, now + 5 * S - 1) && wifi_roam_due(&r, -80, false, now + 5 * S));
+    }
     return 0;
 }
 """

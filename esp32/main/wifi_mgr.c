@@ -1051,8 +1051,8 @@ void wifi_mgr_log_signal(void) {
 }
 
 // The strongest other access point of the network in use worth moving to, from
-// a scan of these channels (bit n: channel n; 0: all of them).
-static bool nearer_ap(uint32_t channels, bssid_cache_entry_t *to) {
+// a scan of these channels (bit n: channel n; 0: all of them). live: during a call.
+static bool nearer_ap(uint32_t channels, bool live, bssid_cache_entry_t *to) {
     wifi_ap_record_t ap;
     char ssid[SSID_MAX + 1];
     if (!wifi_mgr_connected_ssid(ssid, sizeof(ssid))) return false;
@@ -1077,7 +1077,7 @@ static bool nearer_ap(uint32_t channels, bssid_cache_entry_t *to) {
         }
         portEXIT_CRITICAL(&s_bssid_lock);
     }
-    bool better = heard < 0 && wifi_roam_better(ap.rssi, heard);
+    bool better = heard < 0 && wifi_roam_better(ap.rssi, heard, live);
     if (better) {
         ESP_LOGI(TAG, "a nearer access point: %d dBm, the one in use %d dBm", heard, ap.rssi);
     } else if (heard < 0) {
@@ -1090,7 +1090,7 @@ static bool nearer_ap(uint32_t channels, bssid_cache_entry_t *to) {
 
 bool wifi_mgr_find_nearer_ap(void) {
     bssid_cache_entry_t to;
-    return nearer_ap(0, &to);
+    return nearer_ap(0, false, &to);
 }
 
 #if WIFI_MGR_HOP
@@ -1178,7 +1178,7 @@ wifi_move_t wifi_mgr_move_keeping_link(void) {
     // channel heard yet, the three most networks use; the looks outside calls scan them all.
     if (!(known & ~(1u << ap.primary))) known |= 1u << 1 | 1u << 6 | 1u << 11;
     bssid_cache_entry_t to;
-    return nearer_ap(known, &to) ? hop(&to) : WIFI_MOVE_NONE;
+    return nearer_ap(known, true, &to) ? hop(&to) : WIFI_MOVE_NONE;
 }
 
 wifi_move_t wifi_mgr_hop_in_place(void) {

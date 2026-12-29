@@ -1593,6 +1593,8 @@ int main(int argc, char **argv) {
         s_aps[near].rssi = -80;
         s_aps[far].rssi = -76;
         CHECK(!wifi_mgr_find_nearer_ap());   // both weak and alike: stays
+        s_aps[near].rssi = -70;
+        CHECK(!wifi_mgr_find_nearer_ap());   // 6 dB: enough during a call only
         printf("PASS nearer_ap\n");
 #if WIFI_MGR_HOP
     } else if (!strcmp(which, "hop")) {
@@ -1609,7 +1611,8 @@ int main(int argc, char **argv) {
         s_aps[near].rssi = -84;
         CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE && on(far) && s_scans > scans);
         CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE && on(far));
-        s_aps[near].rssi = -55;
+        s_aps[far].rssi = -76;   // 6 dB: enough during a call on a link this weak
+        s_aps[near].rssi = -70;
         CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DONE && on(near));
         CHECK(s_netif_downs == downs && wifi_mgr_is_connected());
         CHECK(!s_timer || !s_timer->running);

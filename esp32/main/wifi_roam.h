@@ -28,10 +28,13 @@
 #define WIFI_ROAM_WEAK_RSSI   (-72)   // weaker than this, look around
 #define WIFI_ROAM_MIN_RSSI    (-75)   // never move to one weaker (app.c's WIFI_QUICK_MIN_RSSI: a direct join)
 #define WIFI_ROAM_MARGIN_DB   8       // nor to one not clearly stronger: no hopping between two alike
+#define WIFI_ROAM_LOST_RSSI   (-76)   // during a call, this or weaker loses its audio: the two below
+#define WIFI_ROAM_LOST_MARGIN_DB 5    // a smaller gain is worth the move then
 #define WIFI_ROAM_WEAK_TICKS  3       // weak this many looks in a row, not one dip
 #define WIFI_ROAM_WAIT_MIN_US (15LL * 1000 * 1000)       // after a look that found none, doubling
 #define WIFI_ROAM_WAIT_MAX_US (60LL * 1000 * 1000)       // screen on
 #define WIFI_ROAM_WAIT_LIVE_US (5LL * 1000 * 1000)       // during a call: a weak link stalls it within seconds
+#define WIFI_ROAM_WAIT_LOST_US (2LL * 1000 * 1000)       // and at WIFI_ROAM_LOST_RSSI, after a look that found none
 #define WIFI_ROAM_WAIT_ASLEEP_US (5LL * 60 * 1000 * 1000)   // screen off: a scan costs battery
 
 typedef struct {
@@ -75,7 +78,19 @@ static inline void wifi_roam_none(wifi_roam_t *r, bool asleep, int64_t now_us) {
     r->wait_us = wait * 2 < max ? wait * 2 : max;
 }
 
+// A look during a call is over; rssi: the link's now (0: unknown). Lost and
+// not moved, it looks again soon, without counting weak looks afresh. After a
+// move always the longer wait, so two alike never trade the call back and forth.
+static inline void wifi_roam_live_looked(wifi_roam_t *r, bool moved, int rssi, int64_t now_us) {
+    bool lost = !moved && rssi < 0 && rssi <= WIFI_ROAM_LOST_RSSI;
+    wifi_roam_reset(r);
+    if (lost) r->weak = WIFI_ROAM_WEAK_TICKS;
+    r->next_us = now_us + (lost ? WIFI_ROAM_WAIT_LOST_US : WIFI_ROAM_WAIT_LIVE_US);
+}
+
 // Whether an access point heard at `other` is worth leaving one at `mine` for.
-static inline bool wifi_roam_better(int mine, int other) {
-    return other >= WIFI_ROAM_MIN_RSSI && other >= mine + WIFI_ROAM_MARGIN_DB;
+// live: during a call.
+static inline bool wifi_roam_better(int mine, int other, bool live) {
+    int margin = live && mine <= WIFI_ROAM_LOST_RSSI ? WIFI_ROAM_LOST_MARGIN_DB : WIFI_ROAM_MARGIN_DB;
+    return other >= WIFI_ROAM_MIN_RSSI && other >= mine + margin;
 }

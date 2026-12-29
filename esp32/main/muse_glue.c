@@ -740,8 +740,7 @@ static void roam_poll(wifi_roam_t *roam) {
             muse_chat_link_moved();
 #endif
         }
-        wifi_roam_reset(roam);
-        roam->next_us = esp_timer_get_time() + WIFI_ROAM_WAIT_LIVE_US;
+        wifi_roam_live_looked(roam, r == WIFI_MOVE_DONE, wifi_mgr_rssi(), esp_timer_get_time());
         return;
     }
     if (asked) ESP_LOGI(TAG, "a call on a weak link: looking for a nearer access point first");
