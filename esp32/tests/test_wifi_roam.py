@@ -76,6 +76,41 @@ int main(void) {
         CHECK(r.weak == 0 && !wifi_roam_due(&r, -80, false, now + 3 * S) && !wifi_roam_due(&r, -80, false, now + 4 * S));
         CHECK(!wifi_roam_due(&r, -80, false, now + 5 * S - 1) && wifi_roam_due(&r, -80, false, now + 5 * S));
     }
+    // A call's audio away for 3 s: the router is asked, then every 3 s; a good signal between doesn't hurry it.
+    wifi_roam_t q = {0};
+    CHECK(!wifi_roam_stalled(&q, 0, false, S) && !wifi_roam_stalled(&q, 2999, false, S));
+    CHECK(!wifi_roam_stalled(&q, 3000, true, S) && wifi_roam_stalled(&q, 3000, false, S));
+    wifi_roam_reset(&q);
+    CHECK(!wifi_roam_stalled(&q, 9000, false, 4 * S - 1) && wifi_roam_stalled(&q, 9000, false, 4 * S));
+    // One look during a call: the known channels only, but 1, 6 and 11 too at
+    // the first look and one in WIFI_ROAM_SWEEP_LOOKS after it.
+    uint8_t ch[WIFI_ROAM_LOOK_CHANNELS];
+    unsigned looks = 0;
+    for (int i = 0; i < 3; i++) {   // none known: always those three
+        CHECK(wifi_roam_channels(0, &looks, ch) == 3 && ch[0] == 1 && ch[1] == 6 && ch[2] == 11);
+    }
+    looks = 0;
+    for (int i = 0; i < 9; i++) {
+        int n = wifi_roam_channels(1u << 1, &looks, ch);
+        if (i % WIFI_ROAM_SWEEP_LOOKS == 0) CHECK(n == 3 && ch[0] == 6 && ch[1] == 11 && ch[2] == 1);
+        else CHECK(n == 1 && ch[0] == 1);
+    }
+    // Whatever is known, every known channel and 1, 6 and 11 come within eight looks, none twice in one.
+    for (uint32_t known = 0; known < 1u << 14; known += 2) {
+        uint32_t heard = 0;
+        looks = 0;
+        for (int i = 0; i < 8; i++) {
+            uint32_t one = 0;
+            int n = wifi_roam_channels(known, &looks, ch);
+            CHECK(n >= 1 && n <= WIFI_ROAM_LOOK_CHANNELS);
+            for (int j = 0; j < n; j++) {
+                CHECK(ch[j] >= 1 && ch[j] <= 13 && !(one >> ch[j] & 1));
+                one |= 1u << ch[j];
+            }
+            heard |= one;
+        }
+        CHECK(heard == (known | 1u << 1 | 1u << 6 | 1u << 11));
+    }
     return 0;
 }
 """

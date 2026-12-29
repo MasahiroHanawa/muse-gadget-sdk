@@ -138,9 +138,15 @@ static ssize_t esp_tls_conn_write(esp_tls_t *, const void *buf, size_t len)
     return (ssize_t)len;
 }
 static int64_t rest_at;   /* when the rest of a stalled pong comes (0: never) */
+static std::string trickle;   /* or a byte of this every trickle_us from there on */
+static int64_t trickle_us;
 static ssize_t esp_tls_conn_read(esp_tls_t *, void *buf, size_t len)
 {
-    if (rest_at && clock_us >= rest_at) {
+    if (rest_at && clock_us >= rest_at && !trickle.empty()) {
+        inbound += trickle[0];
+        trickle.erase(0, 1);
+        rest_at += trickle_us;
+    } else if (rest_at && clock_us >= rest_at) {
         inbound += '\0';
         rest_at = 0;
     }
@@ -177,6 +183,19 @@ int main(int argc, char **argv)
 {
     clock_us = 1000000;
     ensure_connected();
+    if (argc == 2) {   /* a frame coming in a byte every 1.5 s, the hang-up 1 s in */
+        int64_t t0 = clock_us;
+        inbound = std::string("\x82", 1);
+        in_at = 0;
+        avail_at = 0;
+        trickle = std::string("\x7e\x00\x80", 3) + std::string(128, 'x');
+        trickle_us = 1500000;
+        rest_at = t0 + trickle_us;
+        hangup_at = t0 + 1000000;
+        bool ok = poll_socket();
+        printf("%d %lld\n", ok, (long long)((clock_us - t0) / 1000));
+        return 0;
+    }
     if (argc == 5) {   /* stall: ms from its start to the first move, between moves, to the hang-up, to the rest of the frame */
         int64_t t0 = clock_us;
         auto at = [&](int i) { return atoi(argv[i]) ? t0 + atoi(argv[i]) * 1000LL : 0; };
@@ -212,7 +231,7 @@ class ChatLiveness(unittest.TestCase):
                             if line.startswith(('#define PROBE_', '#define IO_', '#define SCRATCH ')))
         auth = (ROOT / 'components/noise_device_key_auth/include/noise_device_key_auth.h').read_text()
         constants += re.search(r'^#define NOISE_DEVICE_KEY_WS_RECV_CLOSED .*$', auth, re.M).group(0) + '\n'
-        io = source[source.index('/* Moves to another access point'):source.index('static bool ws_send_binary(')]
+        io = source[source.index('#if CONFIG_MUSE_REALTIME_VOICE\n/* When a transfer first'):source.index('static bool ws_send_binary(')]
         ping = source[source.index('static bool ws_send_ping('):]
         ping = ping[:ping.index('\n}\n') + 3]
         recv = source[source.index('static ssize_t ws_recv('):source.index('/* Query escaping')]
@@ -320,6 +339,12 @@ class ChatLiveness(unittest.TestCase):
         self.assertEqual(self.stall(move_ms=5000, hangup_ms=11000), (False, 13000))
         # A frame that finishes meanwhile keeps the connection, and the hang-up goes the usual way.
         self.assertEqual(self.stall(hangup_ms=1000, rest_ms=2000), (True, 2000))
+
+    def test_a_hang_up_ends_a_trickle_in_2_s(self):
+        # Each part of the frame comes within 2 s of the last: together they'd keep the hang-up waiting for minutes.
+        ran = run_child([str(self.binary), 'trickle'], capture_output=True, text=True, env=ENV)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(ran.stdout.split(), ['0', '3000'])
 
     def test_a_connection_heard_from_just_now_is_used_without_a_ping(self):
         got = self.turn(2, self.SILENT)

@@ -65,6 +65,8 @@ typedef uint32_t EventBits_t;
 #define BIT4 0x10
 #define BIT5 (1u << 5)
 #define BIT6 (1u << 6)
+#define BIT7 (1u << 7)
+#define BIT8 (1u << 8)
 EventGroupHandle_t xEventGroupCreate(void);
 EventBits_t xEventGroupSetBits(EventGroupHandle_t g, EventBits_t bits);
 EventBits_t xEventGroupClearBits(EventGroupHandle_t g, EventBits_t bits);
@@ -84,12 +86,15 @@ TimerHandle_t xTimerCreate(const char *name, TickType_t period, BaseType_t reloa
 BaseType_t xTimerChangePeriod(TimerHandle_t t, TickType_t period, TickType_t wait);
 BaseType_t xTimerStart(TimerHandle_t t, TickType_t wait);
 BaseType_t xTimerStop(TimerHandle_t t, TickType_t wait);
+BaseType_t xTimerIsTimerActive(TimerHandle_t t);
 
 // ---- esp_event / esp_netif ----
 typedef const char *esp_event_base_t;
 extern esp_event_base_t const WIFI_EVENT;
 extern esp_event_base_t const IP_EVENT;
 #define ESP_EVENT_ANY_ID (-1)
+#define ESP_EVENT_DEFINE_BASE(id) esp_event_base_t const id = #id
+esp_err_t esp_event_post(esp_event_base_t base, int32_t id, const void *data, size_t size, TickType_t wait);
 typedef void (*esp_event_handler_t)(void *arg, esp_event_base_t base, int32_t id, void *data);
 typedef void *esp_event_handler_instance_t;
 esp_err_t esp_event_loop_create_default(void);

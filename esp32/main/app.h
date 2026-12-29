@@ -64,6 +64,7 @@ bool app_resetup_open(void);
 
 #if CONFIG_MUSE_ENABLED
 #include "muse_link.h"
+#include "wifi_roam.h"
 
 // Muse (muse_glue.c) drives setup through these; all are safe from any task.
 
@@ -89,6 +90,14 @@ app_wifi_join_t app_wifi_join_saved(int timeout_ms, bool first_only);
 // When the last join that scanned, this one or the one at boot, found no saved
 // network nearby (esp_timer_get_time()); 0 if it found one.
 int64_t app_wifi_none_nearby_at(void);
+// Whether no setup operation (a join, an update, a reset, a nap) has the
+// operation gate and none waits: a look around may take the radio.
+bool app_wifi_idle(void);
+// Looks for an access point (wifi_mgr_look() or another) and moves to it while
+// still() says so (wifi_mgr_hop()), all under that gate; setup from the phone
+// may cancel it, as a background join. WIFI_MOVE_NONE also while an operation
+// has the gate. The keeper's alone.
+wifi_move_t app_wifi_roam(bool (*look)(wifi_hop_t *to), bool (*still)(void));
 // Drops the VM session and leaves Wi-Fi, so the radio can sleep;
 // app_wifi_join_saved() brings both back. Returns false when busy.
 bool app_wifi_nap(void);

@@ -6563,6 +6563,36 @@ app_wifi_join_t app_wifi_join_saved(int timeout_ms, bool first_only) {
     return result;
 }
 
+// Setup waits for the gate, or a reset is still to finish: no move on the
+// connection it is about to end (join_saved_networks() joins nothing then).
+static bool wifi_spoken_for(void) {
+    return atomic_load(&s_join_cancels) > 0
+           || atomic_load_explicit(&s_boot_unpair_pending, memory_order_acquire)
+           || atomic_load_explicit(&s_setup_reset_pending, memory_order_acquire)
+           || atomic_load_explicit(&s_unpair_pending, memory_order_acquire)
+           || atomic_load_explicit(&s_token_revoked_reset_pending, memory_order_acquire);
+}
+
+bool app_wifi_idle(void) {
+    return !wifi_spoken_for() && s_operation_gate && uxSemaphoreGetCount(s_operation_gate) > 0;
+}
+
+static bool (*s_roam_still)(void);   // app_wifi_roam()'s, the gate's holder's
+static bool roam_wanted(void) {
+    return !wifi_spoken_for() && s_roam_still();
+}
+
+wifi_move_t app_wifi_roam(bool (*look)(wifi_hop_t *to), bool (*still)(void)) {
+    if (!operation_gate_try()) return WIFI_MOVE_NONE;
+    s_roam_still = still;
+    atomic_store(&s_background_join, true);   // setup may cancel it (provision_gate_take())
+    wifi_hop_t to;
+    wifi_move_t moved = roam_wanted() && look(&to) ? wifi_mgr_hop(&to, roam_wanted) : WIFI_MOVE_NONE;
+    atomic_store(&s_background_join, false);
+    operation_gate_give();
+    return moved;
+}
+
 int64_t app_wifi_none_nearby_at(void) {
     return s_none_nearby_us;
 }

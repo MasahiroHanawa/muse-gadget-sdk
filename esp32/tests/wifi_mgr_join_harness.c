@@ -35,6 +35,10 @@
 #include "link_events.h"
 #include "wifi_known.h"
 #include "wifi_mgr.h"
+#include "wifi_roam.h"
+#if WIFI_MGR_HOP
+#include "wifi_gateway.h"
+#endif
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
 
@@ -87,9 +91,17 @@ EventBits_t xEventGroupClearBits(EventGroupHandle_t g, EventBits_t b) {
 EventBits_t xEventGroupGetBits(EventGroupHandle_t g) { return g->bits; }
 // The radio answers inside esp_wifi_connect() and esp_wifi_scan_start():
 // whatever it set is there now.
+static void (*s_on_wait)(void);
+static EventBits_t s_on_wait_not = BIT4;   // but not a scan's wait for its end
 EventBits_t xEventGroupWaitBits(EventGroupHandle_t g, EventBits_t b, BaseType_t clear,
                                 BaseType_t all, TickType_t wait) {
     (void)all; (void)wait;
+    // Another task, or the event loop, while this one waits: nothing it waits for is there yet.
+    void (*hook)(void) = !(g->bits & b) && b != s_on_wait_not ? s_on_wait : NULL;
+    if (hook) {
+        s_on_wait = NULL;
+        hook();
+    }
     EventBits_t got = g->bits;
     if (clear) g->bits &= ~(got & b);
     return got;
@@ -152,6 +164,7 @@ static BaseType_t timer_command(TimerHandle_t t, bool run) {
 }
 BaseType_t xTimerChangePeriod(TimerHandle_t t, TickType_t p, TickType_t w) { (void)p; (void)w; t->changes++; return timer_command(t, true); }
 BaseType_t xTimerStart(TimerHandle_t t, TickType_t w) { (void)w; return timer_command(t, true); }
+BaseType_t xTimerIsTimerActive(TimerHandle_t t) { return t->running; }
 BaseType_t xTimerStop(TimerHandle_t t, TickType_t w) { (void)w; return timer_command(t, false); }
 // Another task, between the timer coming due and its callback (its commands
 // queued behind the callback's run): once, at the next firing.
@@ -195,6 +208,21 @@ esp_err_t esp_event_handler_instance_register(esp_event_base_t base, int32_t id,
     s_handlers[s_nhandlers++].h = h;
     return ESP_OK;
 }
+// A post to the loop is taken there and then too; s_before_post: what the loop had still to deliver before it.
+static void (*s_before_post)(void);
+static int s_posts_refused;
+static bool s_in_post;   // its handler runs: it may not call the driver, which may wait for the loop
+esp_err_t esp_event_post(esp_event_base_t base, int32_t id, const void *data, size_t size, TickType_t wait) {
+    (void)size; (void)wait;
+    if (s_posts_refused) { s_posts_refused--; return ESP_FAIL; }
+    void (*hook)(void) = s_before_post;
+    s_before_post = NULL;
+    if (hook) hook();
+    s_in_post = true;
+    post_event(NULL, base, id, (void *)data);
+    s_in_post = false;
+    return ESP_OK;
+}
 struct fake_netif { int unused; };
 static struct fake_netif s_netif;
 esp_err_t esp_netif_init(void) { return ESP_OK; }
@@ -210,6 +238,7 @@ typedef struct {
     const char *password;   // a secured AP's
     bool hidden;            // answers only a scan or join that names it
     bool present;
+    int router;             // the one behind it, all at the same gateway address
 } fake_ap_t;
 
 static fake_ap_t s_aps[640];
@@ -286,12 +315,18 @@ void __real_esp_netif_action_disconnected(void *n, esp_event_base_t b, int32_t i
 void __wrap_esp_netif_action_disconnected(void *n, esp_event_base_t b, int32_t id, void *d);
 #endif
 static int s_refuse;   // this many associations fail first
+static int s_silent;   // this many get no word: they're made only as the station gives up on them
+static bool s_mute;    // the driver never says the station left
+static void (*s_between_handlers)(void);   // another task, between the default handler of a drop and wifi_mgr's
 static void deliver_disconnect(int reason, const uint8_t *bssid) {
 #if WIFI_MGR_HOP
     __wrap_esp_netif_action_disconnected(&s_netif, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
 #else
     __real_esp_netif_action_disconnected(&s_netif, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
 #endif
+    void (*hook)(void) = s_between_handlers;
+    s_between_handlers = NULL;
+    if (hook) hook();
     wifi_event_sta_disconnected_t ev = { .reason = (uint8_t)reason, .rssi = -60 };
     if (bssid) memcpy(ev.bssid, bssid, 6);
     s_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &ev);
@@ -320,7 +355,10 @@ static void stall_connect(void) {
     s_connect_stall = 0;
 }
 
+static bool s_unsaid;   // associated, and not said yet
+static esp_err_t say_associated(void);
 esp_err_t esp_wifi_connect(void) {
+    CHECK(!s_in_post);
     stall_connect();
     s_connect_calls++;
     if (s_scan_running) s_scan_cut = true;
@@ -353,6 +391,16 @@ esp_err_t esp_wifi_connect(void) {
         return ESP_OK;
     }
     s_joined = best;
+    if (s_silent > 0) {
+        s_silent--;
+        s_unsaid = true;
+        return ESP_OK;
+    }
+    return say_associated();
+}
+
+static esp_err_t say_associated(void) {
+    fake_ap_t *a = &s_aps[s_joined];
     // Associated (the driver names the network), then the address.
     wifi_event_sta_connected_t assoc = { .channel = a->channel, .authmode = a->auth };
     size_t n = strnlen(a->ssid, sizeof(assoc.ssid));
@@ -369,8 +417,14 @@ esp_err_t esp_wifi_connect(void) {
 
 static int s_disconnect_calls;
 esp_err_t esp_wifi_disconnect(void) {
+    CHECK(!s_in_post);
     s_disconnect_calls++;
     if (s_scan_running) s_scan_cut = true;
+    if (s_mute) return ESP_OK;
+    if (s_unsaid) {   // the word of it, just before the leave's
+        s_unsaid = false;
+        say_associated();
+    }
     if (s_joined >= 0) {
         uint8_t bssid[6];
         memcpy(bssid, s_aps[s_joined].bssid, 6);
@@ -409,16 +463,19 @@ esp_err_t esp_wifi_get_config(wifi_interface_t ifx, wifi_config_t *conf) {
     }
     return ESP_OK;
 }
-esp_err_t esp_wifi_set_config(wifi_interface_t ifx, wifi_config_t *conf) { (void)ifx; s_cfg = *conf; return ESP_OK; }
+esp_err_t esp_wifi_set_config(wifi_interface_t ifx, wifi_config_t *conf) { (void)ifx; CHECK(!s_in_post); s_cfg = *conf; return ESP_OK; }
 
 static int by_rssi(const void *a, const void *b) {
     return ((const wifi_ap_record_t *)b)->rssi - ((const wifi_ap_record_t *)a)->rssi;
 }
 
 static int s_scans, s_full_scans;   // full: every channel
+static uint8_t s_scanned[64];       // the channel of each, in order
+static int s_nscanned;
 esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *sc, bool block) {
     s_scans++;
     if (!sc->channel) s_full_scans++;
+    if (s_nscanned < (int)sizeof(s_scanned)) s_scanned[s_nscanned++] = sc->channel;
     s_scan_running = true;
     s_scan_cut = false;
     void (*during)(void) = s_during_scan;
@@ -429,6 +486,7 @@ esp_err_t esp_wifi_scan_start(const wifi_scan_config_t *sc, bool block) {
         fake_ap_t *a = &s_aps[i];
         if (!a->present) continue;
         if (sc->ssid && strcmp(a->ssid, (const char *)sc->ssid) != 0) continue;
+        if (sc->channel && a->channel != sc->channel) continue;
         wifi_ap_record_t *r = &s_scan[s_nscan++];
         memset(r, 0, sizeof(*r));
         memcpy(r->bssid, a->bssid, 6);
@@ -452,6 +510,37 @@ esp_err_t esp_wifi_scan_stop(void) {
     if (s_scan_running) s_scan_cut = true;
     return ESP_OK;
 }
+#if WIFI_MGR_HOP
+// The router behind the access point in use, each with its own hardware address, all at one gateway address.
+static bool s_gateway_unknown;
+static int s_mute_at = -1;   // this access point leads to a router that says nothing
+static int s_gateway_asks;
+static void (*s_answered)(void);   // another task, as the router answers
+static int s_router;   // the one lwIP has in its table: the last access point's
+bool wifi_gateway_answer(esp_netif_t *netif, const wifi_gateway_t *gw, uint8_t mac[6]) {
+    (void)netif; (void)gw;
+    if (s_joined < 0 || s_joined == s_mute_at) return false;
+    void (*hook)(void) = s_answered;
+    s_answered = NULL;
+    if (hook) hook();
+    s_router = s_aps[s_joined].router;
+    memcpy(mac, (uint8_t[6]){ 2, 9, 9, 9, 9, (uint8_t)s_router }, 6);
+    return true;
+}
+bool wifi_gateway_read(esp_netif_t *netif, wifi_gateway_t *gw) {
+    (void)netif;
+    gw->ip = 1;
+    memcpy(gw->mac, (uint8_t[6]){ 2, 9, 9, 9, 9, (uint8_t)s_router }, 6);
+    return !s_gateway_unknown;
+}
+void wifi_gateway_ask(esp_netif_t *netif, const wifi_gateway_t *gw, bool fresh) {
+    (void)netif; (void)gw; (void)fresh;
+    s_gateway_asks++;
+}
+static int s_confirms;   // the address, with the DHCP server
+void wifi_gateway_confirm_address(esp_netif_t *netif) { (void)netif; s_confirms++; }
+#endif
+
 static bool s_ap_num_fails;
 static int s_claimed = -1;   // a count of its own (a coprocessor's word), else what the scan heard
 esp_err_t esp_wifi_scan_get_ap_num(uint16_t *n) {
@@ -562,6 +651,68 @@ static int joined_then_dropped(void) {
     CHECK(s_timer && s_timer->running && !wifi_mgr_is_connected());
     return home;
 }
+
+#if WIFI_MGR_HOP
+// The keeper's look and move of one pass.
+static bool s_still = true;
+static bool still(void) { return s_still; }
+static wifi_move_t look_and_move(void) {
+    wifi_hop_t to;
+    return wifi_mgr_look_in_call(&to) ? wifi_mgr_hop(&to, still) : WIFI_MOVE_NONE;
+}
+
+// Joined to a far access point (channel 6, weak now) with a near one of the network on channel 1.
+static int s_far, s_near;
+static void far_and_near(void) {
+    s_far = add_ap("home", 1, -50, WIFI_AUTH_WPA2_PSK, "longpassword");
+    CHECK(join("home", "longpassword") && on(s_far));
+    s_near = add_ap("home", 2, -50, WIFI_AUTH_WPA2_PSK, "longpassword");
+    s_aps[s_near].channel = 1;
+    s_aps[s_far].rssi = -84;
+}
+
+// Down for good: nothing associated, nothing to come back.
+static bool gone(void) {
+    return s_joined < 0 && !wifi_mgr_is_connected() && !s_netif_up && !(s_timer && s_timer->running);
+}
+static void lose_it(void) {   // the access point in use goes
+    uint8_t bssid[6];
+    memcpy(bssid, s_aps[s_joined].bssid, 6);
+    s_joined = -1;
+    deliver_disconnect(WIFI_REASON_BEACON_TIMEOUT, bssid);
+}
+static void timer_comes_due(void) {
+    s_timer->running = true;
+    timer_due();
+}
+static wifi_hop_t s_to;
+static wifi_move_t s_moved;
+static void hop_now(void) { s_moved = wifi_mgr_hop(&s_to, still); }
+static void call_off(void) { s_still = false; }
+static int s_withdraw_after;   // withdrawn right after this many more answers
+static bool still_until(void) {
+    if (s_withdraw_after-- == 0) wifi_off();
+    return true;
+}
+static void another_join(void) { wifi_mgr_connect("home", "longpassword", WIFI_KNOWN_AUTH_PSK, 50); }   // waits for the radio
+
+// A drop whose default handler has run, the move begun by another task before wifi_mgr's own handler does.
+static _Atomic int s_hop_at;   // 1: waiting for the word of its leave, 2: the drop is dealt with
+static void hop_waits_for_the_drop(void) {
+    s_hop_at = 1;
+    while (s_hop_at != 2) nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+}
+static void *hop_thread(void *arg) { hop_now(); return arg; }
+static pthread_t s_hopper;
+static void hop_begins(void) {
+    s_on_wait = hop_waits_for_the_drop;
+    if (pthread_create(&s_hopper, NULL, hop_thread, NULL) != 0) abort();
+    for (int i = 0; s_hop_at != 1; i++) {
+        if (i == 5000) abort();
+        nanosleep(&(struct timespec){ 0, 1000000 }, NULL);
+    }
+}
+#endif
 
 int main(int argc, char **argv) {
     wifi_mgr_init();
@@ -1574,70 +1725,354 @@ int main(int argc, char **argv) {
         s_timer->running = true;   // the stop lost behind the wait's restart
         CHECK(timer_due() && s_connect_calls == connects + 1 && wifi_mgr_is_connected());
         printf("PASS reconnect_during_join\n");
+#if WIFI_MGR_HOP
     } else if (!strcmp(which, "nearer_ap")) {
         // Carried away from the access point it joined, with another of the
-        // same network near: found while still connected, and the next join
-        // goes straight to it.
+        // same network near: found while still connected, and moved to.
         int far = add_ap("home", 1, -50, WIFI_AUTH_WPA2_PSK, "longpassword");
-        CHECK(!wifi_mgr_find_nearer_ap() && wifi_mgr_rssi() == 0);   // not connected
+        CHECK(!wifi_mgr_look(&s_to) && wifi_mgr_rssi() == 0);   // not connected
         CHECK(join("home", "longpassword") && on(far));
-        CHECK(!wifi_mgr_find_nearer_ap());   // the only one there is
+        CHECK(!wifi_mgr_look(&s_to));   // the only one there is
         int near = add_ap("home", 2, -55, WIFI_AUTH_WPA2_PSK, "longpassword");
         add_ap("cafe", 3, -30, WIFI_AUTH_WPA2_PSK, "other");      // stronger, not this network
         add_ap("home", 4, -20, WIFI_AUTH_OPEN, NULL);             // an open lookalike, never moved to
-        CHECK(!wifi_mgr_find_nearer_ap());   // no stronger than the one in use
+        CHECK(!wifi_mgr_look(&s_to));   // no stronger than the one in use
         s_aps[far].rssi = -84;
         CHECK(wifi_mgr_rssi() == -84);
-        CHECK(wifi_mgr_find_nearer_ap() && on(far));
-        CHECK(join("home", "longpassword") && on(near) && first_pinned(near));
+        CHECK(wifi_mgr_look(&s_to) && on(far));
+        CHECK(wifi_mgr_hop(&s_to, NULL) == WIFI_MOVE_DONE && on(near));
         s_aps[near].rssi = -80;
         s_aps[far].rssi = -76;
-        CHECK(!wifi_mgr_find_nearer_ap());   // both weak and alike: stays
+        CHECK(!wifi_mgr_look(&s_to));   // both weak and alike: stays
         s_aps[near].rssi = -70;
-        CHECK(!wifi_mgr_find_nearer_ap());   // 6 dB: enough during a call only
+        CHECK(!wifi_mgr_look(&s_to));   // 6 dB: enough during a call only
         printf("PASS nearer_ap\n");
-#if WIFI_MGR_HOP
     } else if (!strcmp(which, "hop")) {
         // A move during a call: the interface never goes down, so what runs over it goes on.
-        int far = add_ap("home", 1, -50, WIFI_AUTH_WPA2_PSK, "longpassword");
-        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE);   // not connected
-        CHECK(join("home", "longpassword") && on(far));
-        int near = add_ap("home", 2, -55, WIFI_AUTH_WPA2_PSK, "longpassword");
-        s_aps[near].channel = 1;
-        s_aps[far].rssi = -84;
-        int downs = s_netif_downs;
-        // Never a look at every channel: 2 s without the radio stall the call. Only the channel in use is known yet.
-        int full = s_full_scans, scans = s_scans;
+        CHECK(look_and_move() == WIFI_MOVE_NONE);   // not connected
+        far_and_near();
+        int far = s_far, near = s_near;
+        int downs = s_netif_downs, full = s_full_scans, scans = s_scans;
         s_aps[near].rssi = -84;
-        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE && on(far) && s_scans > scans);
-        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE && on(far));
+        CHECK(look_and_move() == WIFI_MOVE_NONE && on(far) && s_scans == scans + 3);   // never every channel
         s_aps[far].rssi = -76;   // 6 dB: enough during a call on a link this weak
         s_aps[near].rssi = -70;
-        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DONE && on(near));
-        CHECK(s_netif_downs == downs && wifi_mgr_is_connected());
+        CHECK(look_and_move() == WIFI_MOVE_DONE && on(near) && s_gateway_asks == 1 && s_confirms == 1);
+        CHECK(s_netif_downs == downs && s_netif_up);
         CHECK(!s_timer || !s_timer->running);
-        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE && on(near));
-        CHECK(wifi_mgr_hop_in_place() == WIFI_MOVE_DONE && on(near) && s_netif_downs == downs);
+        CHECK(look_and_move() == WIFI_MOVE_NONE && on(near));
+        wifi_hop_t here;
+        CHECK(wifi_mgr_hop_here(&here) && wifi_mgr_hop(&here, NULL) == WIFI_MOVE_DONE && on(near) && s_netif_downs == downs);
         // One refused attempt is made again.
         s_aps[near].rssi = -84;
         s_aps[far].rssi = -50;
         s_refuse = 1;
-        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DONE);
-        CHECK(on(far) && s_netif_downs == downs && wifi_mgr_is_connected());
-        // One that never works is a drop like any other: down, and the reconnect takes it back.
+        CHECK(look_and_move() == WIFI_MOVE_DONE);
+        CHECK(on(far) && s_netif_downs == downs);
+        // One that never works is a drop like any other: down once, and the reconnect takes it back.
         s_aps[far].rssi = -84;
         s_aps[near].rssi = -50;
         s_refuse = 3;
-        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DROPPED);
-        CHECK(s_full_scans == full);
+        CHECK(look_and_move() == WIFI_MOVE_DROPPED);
         CHECK(s_netif_downs == downs + 1 && !wifi_mgr_is_connected() && s_timer->running);
-        CHECK(timer_due() && wifi_mgr_is_connected() && s_netif_up);
+        s_aps[near].present = false;
+        CHECK(timer_due() && on(far) && s_netif_up);
+        // The one it failed at is left alone for 30 s, and twice as long when it fails again.
+        s_aps[near].present = true;
+        CHECK(look_and_move() == WIFI_MOVE_NONE && on(far));
+        s_now_us += 30LL * 1000 * 1000;
+        s_refuse = 3;
+        CHECK(look_and_move() == WIFI_MOVE_DROPPED);
+        s_aps[near].present = false;
+        CHECK(timer_due() && on(far));
+        s_aps[near].present = true;
+        s_now_us += 30LL * 1000 * 1000;
+        CHECK(look_and_move() == WIFI_MOVE_NONE && on(far));
+        s_now_us += 30LL * 1000 * 1000;
+        CHECK(look_and_move() == WIFI_MOVE_DONE && on(near));
+        CHECK(s_full_scans == full);
         // A real drop still takes the interface down.
         downs = s_netif_downs;
-        s_joined = -1;
-        deliver_disconnect(200, s_aps[near].bssid);
-        CHECK(s_netif_downs == downs + 1 && !wifi_mgr_is_connected());
+        lose_it();
+        CHECK(s_netif_downs == downs + 1 && !wifi_mgr_is_connected() && s_timer->running);
         printf("PASS hop\n");
+    } else if (!strcmp(which, "hop_other_router")) {
+        // The same name and password on another network: its router isn't the one the address is from (though at the
+        // same address), or doesn't answer. The address goes, and the reconnect gets a new one.
+        far_and_near();
+        s_aps[s_near].router = 7;
+        int downs = s_netif_downs;
+        CHECK(look_and_move() == WIFI_MOVE_DROPPED && s_netif_downs == downs + 1 && !s_netif_up && !s_confirms);
+        CHECK(s_joined < 0 && !wifi_mgr_is_connected() && s_timer->running);
+        // Another router won't change: left alone for 10 minutes at once.
+        s_aps[s_near].present = false;
+        CHECK(timer_due() && on(s_far) && s_netif_up);
+        s_aps[s_near].present = true;
+        s_now_us += 9LL * 60 * 1000 * 1000;
+        CHECK(!wifi_mgr_look(&s_to));
+        s_now_us += 60LL * 1000 * 1000;
+        CHECK(wifi_mgr_look(&s_to) && memcmp(s_to.bssid, s_aps[s_near].bssid, 6) == 0);
+        lose_it();
+        CHECK(timer_due() && on(s_near) && s_netif_up);
+        s_router = 7;
+        // And back, to one whose router says nothing.
+        s_aps[s_near].rssi = -84;
+        s_aps[s_far].rssi = -50;
+        s_mute_at = s_far;
+        s_gateway_asks = 0;
+        CHECK(look_and_move() == WIFI_MOVE_DROPPED && s_gateway_asks > 3 && !s_netif_up && s_timer->running);
+        s_mute_at = -1;
+        // Not known where it is: no move at all.
+        CHECK(timer_due() && wifi_mgr_is_connected());
+        s_gateway_unknown = true;
+        int left = s_disconnect_calls;
+        CHECK(wifi_mgr_hop_here(&s_to) && wifi_mgr_hop(&s_to, NULL) == WIFI_MOVE_NONE && s_disconnect_calls == left);
+        printf("PASS hop_other_router\n");
+    } else if (!strcmp(which, "hop_withdrawn")) {
+        // Wi-Fi turned off, or an unpair, at any point of a move: nothing is joined after it.
+        far_and_near();
+        // After the look, before the move.
+        CHECK(wifi_mgr_look_in_call(&s_to));
+        wifi_off();
+        int connects = s_connect_calls;
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_NONE && s_connect_calls == connects && gone());
+        // And joined again since: the look was another connection's.
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_NONE);
+        CHECK(join("home", "longpassword"));
+        connects = s_connect_calls;
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_NONE && s_connect_calls == connects && wifi_mgr_is_connected());
+        // While it leaves (the word of it not in yet).
+        CHECK(wifi_mgr_hop_here(&s_to));
+        s_between_handlers = wifi_off;
+        connects = s_connect_calls;
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_DROPPED && s_connect_calls == connects && gone());
+        // Between the last word on it and the attempt.
+        CHECK(join("home", "longpassword") && wifi_mgr_hop_here(&s_to));
+        s_between_handlers = NULL;
+        connects = s_connect_calls;
+        s_withdraw_after = 1;
+        CHECK(wifi_mgr_hop(&s_to, still_until) == WIFI_MOVE_DROPPED && s_connect_calls == connects && gone());
+        // While an attempt is under way.
+        CHECK(join("home", "longpassword") && wifi_mgr_hop_here(&s_to));
+        s_silent = 1;
+        s_on_wait = wifi_off;
+        connects = s_connect_calls;
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_DROPPED && s_connect_calls == connects + 1 && gone());
+        // As it ends well.
+        CHECK(join("home", "longpassword") && wifi_mgr_hop_here(&s_to));
+        s_before_post = wifi_off;
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_DROPPED && gone());
+        // Or another join asked for then: the move ends, and leaves the radio to it.
+        CHECK(join("home", "longpassword") && wifi_mgr_hop_here(&s_to));
+        s_before_post = another_join;
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_DROPPED && gone());
+        CHECK(join("home", "longpassword") && wifi_mgr_is_connected());
+        printf("PASS hop_withdrawn\n");
+    } else if (!strcmp(which, "hop_called_off")) {
+        // The person's word since the look (Wi-Fi settings, a nap): it doesn't leave.
+        far_and_near();
+        CHECK(wifi_mgr_look_in_call(&s_to));
+        int left = s_disconnect_calls, downs = s_netif_downs;
+        s_still = false;
+        hop_now();
+        CHECK(s_moved == WIFI_MOVE_NONE && on(s_far) && s_disconnect_calls == left && s_netif_downs == downs);
+        // Once off, no further attempt, and that access point isn't held to have failed.
+        s_still = true;
+        s_between_handlers = call_off;
+        int connects = s_connect_calls;
+        hop_now();
+        CHECK(s_moved == WIFI_MOVE_DROPPED && s_connect_calls == connects && s_timer->running);
+        s_still = true;
+        s_aps[s_near].rssi = -90;
+        s_aps[s_near].present = false;
+        CHECK(timer_due() && on(s_far));
+        s_aps[s_near].present = true;
+        s_aps[s_near].rssi = -50;
+        CHECK(look_and_move() == WIFI_MOVE_DONE && on(s_near));
+        // Setup takes over (wifi_mgr_cancel_join()).
+        CHECK(wifi_mgr_hop_here(&s_to));
+        s_silent = 1;
+        s_on_wait = wifi_mgr_cancel_join;
+        connects = s_connect_calls;
+        hop_now();
+        CHECK(s_moved == WIFI_MOVE_DROPPED && s_connect_calls == connects + 1);
+        CHECK(join("home", "longpassword"));
+        // Called off as the router answers, everything else well: not kept.
+        CHECK(wifi_mgr_hop_here(&s_to));
+        s_still = true;
+        s_answered = call_off;
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_DROPPED && !s_netif_up && s_timer->running);
+        s_still = true;
+        CHECK(timer_due() && wifi_mgr_is_connected());
+        printf("PASS hop_called_off\n");
+    } else if (!strcmp(which, "hop_and_the_timer")) {
+        // A reconnect that comes due during a move waits for it: the station is the move's.
+        far_and_near();
+        lose_it();
+        CHECK(timer_due() && wifi_mgr_is_connected());
+        CHECK(wifi_mgr_hop_here(&s_to));
+        s_silent = 1;
+        s_on_wait = timer_comes_due;
+        int connects = s_connect_calls;
+        hop_now();
+        CHECK(s_moved == WIFI_MOVE_DONE && s_connect_calls == connects + 2 && s_timer->running);   // the move's own two
+        s_timer->running = false;
+        // One outage, one step of the wait, though the driver's word of the leave comes after the move was given up.
+        CHECK(wifi_mgr_hop_here(&s_to));
+        s_mute = true;
+        hop_now();
+        CHECK(s_moved == WIFI_MOVE_DROPPED && s_timer->running);
+        int changes = s_timer->changes;
+        s_mute = false;
+        lose_it();
+        CHECK(s_timer->changes == changes);
+        CHECK(timer_due() && wifi_mgr_is_connected());
+        printf("PASS hop_and_the_timer\n");
+    } else if (!strcmp(which, "hop_and_a_drop")) {
+        // A drop the default handler took before the move began is a drop for wifi_mgr too: down, one reconnect, and
+        // the move ends there.
+        far_and_near();
+        CHECK(wifi_mgr_look_in_call(&s_to));
+        int downs = s_netif_downs, connects = s_connect_calls;
+        s_moved = WIFI_MOVE_DONE;
+        s_between_handlers = hop_now;
+        lose_it();
+        CHECK(s_moved != WIFI_MOVE_DONE && s_netif_downs > downs && !wifi_mgr_is_connected() && !s_netif_up);
+        CHECK(s_connect_calls == connects && s_timer->running);
+        CHECK(timer_due() && wifi_mgr_is_connected() && s_netif_up);
+        // The same with the move already waiting for its leave as wifi_mgr hears of the drop.
+        CHECK(wifi_mgr_hop_here(&s_to));
+        connects = s_connect_calls;
+        s_between_handlers = hop_begins;
+        lose_it();
+        s_hop_at = 2;
+        CHECK(pthread_join(s_hopper, NULL) == 0);
+        CHECK(s_moved == WIFI_MOVE_DROPPED && s_connect_calls == connects && !s_netif_up && !wifi_mgr_is_connected());
+        CHECK(s_timer->running && timer_due() && wifi_mgr_is_connected() && s_netif_up);
+        // One that comes as the move ends well: it isn't kept.
+        CHECK(wifi_mgr_hop_here(&s_to));
+        s_before_post = lose_it;
+        hop_now();
+        CHECK(s_moved == WIFI_MOVE_DROPPED && !s_netif_up && !wifi_mgr_is_connected() && s_timer->running);
+        CHECK(timer_due() && wifi_mgr_is_connected());
+        // A full event queue only delays its end.
+        CHECK(wifi_mgr_hop_here(&s_to));
+        s_posts_refused = 3;
+        hop_now();
+        CHECK(s_moved == WIFI_MOVE_DONE && wifi_mgr_is_connected() && s_netif_up);
+        printf("PASS hop_and_a_drop\n");
+    } else if (!strcmp(which, "hop_late_word")) {
+        // An attempt that associates only as it's given up is over with its disconnect, never the next one's success.
+        far_and_near();
+        s_silent = 1;
+        int connects = s_connect_calls, downs = s_netif_downs;
+        CHECK(look_and_move() == WIFI_MOVE_DONE && on(s_near));
+        CHECK(s_connect_calls == connects + 2 && s_netif_downs == downs);
+        // No word of the leave at all: no attempt follows it, and one reconnect is scheduled, however late it comes.
+        s_aps[s_near].rssi = -84;
+        s_aps[s_far].rssi = -50;
+        s_mute = true;
+        connects = s_connect_calls;
+        CHECK(look_and_move() == WIFI_MOVE_DROPPED && s_connect_calls == connects);
+        CHECK(!wifi_mgr_is_connected() && !s_netif_up && s_timer->running);
+        int changes = s_timer->changes;
+        s_mute = false;
+        lose_it();
+        CHECK(s_timer->running && s_timer->changes == changes);
+        s_aps[s_far].present = false;
+        CHECK(timer_due() && on(s_near) && s_netif_up);
+        s_aps[s_far].present = true;
+        CHECK(wifi_mgr_look(&s_to));   // never asked, so not held to have failed
+        printf("PASS hop_late_word\n");
+    } else if (!strcmp(which, "look_fresh")) {
+        // Only what the look itself hears: not one a scan heard before and that is gone since.
+        far_and_near();
+        wifi_scan_entry_t seen[8];
+        CHECK(wifi_mgr_scan(seen, 8, 0, NULL) == 1);
+        s_aps[s_near].present = false;
+        CHECK(!wifi_mgr_look_in_call(&s_to));
+        CHECK(!wifi_mgr_look(&s_to));
+        s_aps[s_near].present = true;
+        // Back, on a channel this network was never heard on: found once a look goes beyond the known ones.
+        int looks = 1;
+        while (!wifi_mgr_look_in_call(&s_to) && looks < 10) looks++;
+        CHECK(looks == WIFI_ROAM_SWEEP_LOOKS && memcmp(s_to.bssid, s_aps[s_near].bssid, 6) == 0 && s_to.channel == 1);
+        // Heard there once, every look takes it.
+        for (int i = 0; i < WIFI_ROAM_SWEEP_LOOKS; i++) CHECK(wifi_mgr_look_in_call(&s_to) && s_to.channel == 1);
+        printf("PASS look_fresh\n");
+    } else if (!strcmp(which, "look_past_stall")) {
+        // The router answers: nothing is scanned, and nothing moves, whatever is near.
+        far_and_near();
+        s_aps[s_far].rssi = -60;
+        s_nscanned = 0;
+        CHECK(!wifi_mgr_look_past_stall(&s_to) && s_nscanned == 0 && on(s_far));
+        // It doesn't: a weaker access point will do, one too weak to use won't.
+        s_mute_at = s_far;
+        s_aps[s_near].rssi = -76;
+        CHECK(!wifi_mgr_look_past_stall(&s_to) && s_nscanned > 0 && on(s_far));
+        s_aps[s_near].rssi = -72;
+        CHECK(!wifi_mgr_look_in_call(&s_to));
+        CHECK(wifi_mgr_look_past_stall(&s_to) && memcmp(s_to.bssid, s_aps[s_near].bssid, 6) == 0);
+        // Asking emptied lwIP's table: the move still knows the router to look for.
+        s_gateway_unknown = true;
+        int downs = s_netif_downs;
+        CHECK(wifi_mgr_look_past_stall(&s_to));
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_DONE && on(s_near) && s_netif_downs == downs);
+        // Another connection since: what was asked before says nothing about its router.
+        s_gateway_unknown = false;
+        lose_it();
+        s_aps[s_far].present = false;
+        CHECK(timer_due() && on(s_near));
+        s_mute_at = s_near;
+        s_aps[s_far].present = true;
+        s_gateway_unknown = true;
+        wifi_off();
+        CHECK(!wifi_mgr_look_past_stall(&s_to));
+        CHECK(join("home", "longpassword"));
+        s_mute_at = s_joined;
+        CHECK(!wifi_mgr_look_past_stall(&s_to));
+        printf("PASS look_past_stall\n");
+    } else if (!strcmp(which, "look_wpa3")) {
+        // A connection held to WPA3: a WPA2 access point of its name, however strong, is none to move to; the
+        // strongest it can take is, behind it.
+        int far = add_ap("home", 1, -50, WIFI_AUTH_WPA2_WPA3_PSK, "longpassword");
+        CHECK(wifi_mgr_connect("home", "longpassword", WIFI_KNOWN_AUTH_SAE, 1000) && on(far));
+        int wpa2 = add_ap("home", 2, -30, WIFI_AUTH_WPA2_PSK, "longpassword");
+        s_aps[far].rssi = -84;
+        CHECK(!wifi_mgr_look_in_call(&s_to) && !wifi_mgr_look(&s_to) && on(far));
+        int near = add_ap("home", 3, -55, WIFI_AUTH_WPA3_PSK, "longpassword");
+        CHECK(look_and_move() == WIFI_MOVE_DONE && on(near));
+        s_aps[near].rssi = -84;
+        s_aps[far].rssi = -50;
+        CHECK(wifi_mgr_look(&s_to));
+        CHECK(wifi_mgr_hop(&s_to, still) == WIFI_MOVE_DONE && on(far) && s_joined != wpa2);
+        printf("PASS look_wpa3\n");
+    } else if (!strcmp(which, "look_channels")) {
+        // The first look takes 1, 6 and 11 too, the next only the channels this network was heard on; other
+        // saved networks' don't count.
+        static const uint8_t many[] = { 2, 3, 4, 5, 7, 8, 9, 10, 12, 13 };
+        for (size_t i = 0; i < sizeof(many); i++) {
+            s_aps[add_ap("office", (uint8_t)(20 + i), -60, WIFI_AUTH_WPA2_PSK, "other")].channel = many[i];
+        }
+        far_and_near();
+        s_aps[s_near].channel = 9;
+        s_aps[s_near].rssi = -83;
+        wifi_scan_entry_t seen[8];
+        const char *keep[] = { "home", "office" };
+        CHECK(wifi_mgr_scan_keeping(seen, 8, 0, NULL, keep, 2) == 2);
+        s_nscanned = 0;
+        CHECK(!wifi_mgr_look_in_call(&s_to) && !wifi_mgr_look_in_call(&s_to));
+        CHECK(s_nscanned == 5 && memcmp(s_scanned, "\x01\x0b\x06\x06\x09", 5) == 0);
+        s_aps[s_near].rssi = -50;
+        CHECK(look_and_move() == WIFI_MOVE_NONE || on(s_near));   // its turn comes within two looks
+        CHECK(on(s_near) || (look_and_move() == WIFI_MOVE_DONE && on(s_near)));
+        // Half a day on, what was heard then says nothing.
+        s_now_us += 12LL * 3600 * 1000 * 1000 + 1;
+        s_nscanned = 0;
+        s_aps[s_near].present = s_aps[s_far].present = false;
+        CHECK(!wifi_mgr_look_in_call(&s_to) && s_nscanned == 3);
+        for (int i = 0; i < 3; i++) CHECK(s_scanned[i] == 1 || s_scanned[i] == 6 || s_scanned[i] == 11);
+        printf("PASS look_channels\n");
 #endif
     } else if (!strcmp(which, "connected")) {
         // The network the connection in use is on, and since when.

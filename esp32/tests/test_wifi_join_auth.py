@@ -52,27 +52,33 @@ class WifiJoinAuthTest(unittest.TestCase):
             raise unittest.SkipTest("C compiler not available")
         cls.tmp = tempfile.TemporaryDirectory(prefix="wifi-join-auth-")
         cls.addClassCleanup(cls.tmp.cleanup)
-        cls.binary = Path(cls.tmp.name) / "harness"
+        cls.binary = cls.build(cc, "harness", "-DWIFI_MGR_HOP=1")   # as builds with Muse's UI
+        cls.plain = cls.build(cc, "plain")
+
+    @classmethod
+    def build(cls, cc: list, name: str, *flags: str) -> Path:
+        binary = Path(cls.tmp.name) / name
         built = subprocess.run(
             # GNU C for strnlen, as the firmware; its callbacks' unused parameters are ESP-IDF's.
             [*cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Dstrlcpy=fake_strlcpy",
              "-pthread", *sanitizer_flags(),
              # ESP-IDF's default: stations join OWE networks.
              "-DCONFIG_ESP_WIFI_ENABLE_WPA3_OWE_STA=1",
-             "-DWIFI_MGR_HOP=1",   # as builds with live calls
+             *flags,
              # The fakes first: they stand in for ESP-IDF's headers of the same names.
              "-I", str(ROOT / "tests" / "wifi_mgr_fakes"),
              "-I", str(ROOT / "main"),
              "-I", str(ROOT / "components" / "network_proxy" / "include"),
              "-I", str(ROOT / "tests" / "link_fakes"),
              str(ROOT / "tests" / "wifi_mgr_join_harness.c"), str(ROOT / "main" / "wifi_mgr.c"),
-             "-o", str(cls.binary)],
+             "-o", str(binary)],
             capture_output=True, text=True)
         if built.returncode:
             raise AssertionError(built.stdout + built.stderr)
+        return binary
 
-    def run_case(self, case: str) -> None:
-        ran = subprocess.run([str(self.binary), case], capture_output=True, text=True)
+    def run_case(self, case: str, binary: "Path | None" = None) -> None:
+        ran = subprocess.run([str(binary or self.binary), case], capture_output=True, text=True)
         self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)
         self.assertIn(f"PASS {case}", ran.stdout)
 
@@ -84,6 +90,41 @@ class WifiJoinAuthTest(unittest.TestCase):
 
     def test_a_move_during_a_call_keeps_the_address(self) -> None:
         self.run_case("hop")
+
+    def test_a_move_to_another_router_gives_the_address_up(self) -> None:
+        self.run_case("hop_other_router")
+
+    def test_nothing_is_joined_after_a_disconnect_during_a_move(self) -> None:
+        self.run_case("hop_withdrawn")
+
+    def test_a_move_ends_when_it_is_called_off(self) -> None:
+        self.run_case("hop_called_off")
+
+    def test_a_reconnect_waits_for_a_move(self) -> None:
+        self.run_case("hop_and_the_timer")
+
+    def test_builds_without_moves_join_as_before(self) -> None:
+        for case in ("floor", "pin_secured", "joined_ap_cached_by_kind", "connected"):
+            with self.subTest(case=case):
+                self.run_case(case, self.plain)
+
+    def test_a_drop_around_a_move_is_one_drop(self) -> None:
+        self.run_case("hop_and_a_drop")
+
+    def test_an_attempt_given_up_is_never_the_next_ones_success(self) -> None:
+        self.run_case("hop_late_word")
+
+    def test_a_look_goes_by_what_it_hears_now(self) -> None:
+        self.run_case("look_fresh")
+
+    def test_a_stalled_call_leaves_only_an_access_point_whose_router_is_silent(self):
+        self.run_case("look_past_stall")
+
+    def test_a_wpa3_connection_never_looks_to_wpa2(self) -> None:
+        self.run_case("look_wpa3")
+
+    def test_a_look_during_a_call_takes_three_channels(self) -> None:
+        self.run_case("look_channels")
 
     def test_a_short_password_never_joins_an_open_lookalike(self) -> None:
         self.run_case("no_open_lookalike")

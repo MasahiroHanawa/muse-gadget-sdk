@@ -75,7 +75,7 @@ static uint32_t s_creds_gen;
 static bool s_inited = true;
 /* wifi_mgr's reconnect generations: a reconnect armed in this one goes ahead. */
 static atomic_uint s_link_gen = 1, s_kept_gen, s_armed_gen;
-static atomic_bool s_connect_pending;
+static atomic_bool s_connect_pending, s_reconnect_waits;
 typedef void *SemaphoreHandle_t;
 static SemaphoreHandle_t s_reconnect_mutex;
 static int xSemaphoreTake(SemaphoreHandle_t m, int w) { (void)m; (void)w; return pdTRUE; }
@@ -189,18 +189,48 @@ static void stack_monitor_poll(stack_monitor_t *s) { (void)s; }
 /* Moving to a nearer access point (roam_poll): the signal, what the scan finds, and whether a turn has the radio. */
 #include "wifi_roam.h"
 #include <stdatomic.h>
-static atomic_bool s_call_look, s_bench_hop;
-static int rssi_now, roam_scans, busy_after_scan, hops;
-typedef enum { WIFI_MOVE_NONE, WIFI_MOVE_DONE, WIFI_MOVE_DROPPED } wifi_move_t;
-__attribute__((unused)) static wifi_move_t wifi_mgr_move_keeping_link(void) { hops++; return WIFI_MOVE_DONE; }
-__attribute__((unused)) static wifi_move_t wifi_mgr_hop_in_place(void) { return WIFI_MOVE_DONE; }
+#define CONFIG_MUSE_VOICE_SESSION 1
+#define CONFIG_MUSE_REALTIME_VOICE 1
+static atomic_uint s_call_ask;
+static int rssi_now, roam_scans, looks, hops;
+static void (*after_scan)(void);   /* what happens while it looks */
 static bool nearer_ap, voice_busy;
 static bool muse_voice_wifi_busy(void) { return voice_busy; }
 static int link_moves;
-__attribute__((unused)) static void muse_chat_link_moved(void) { link_moves++; }
+static void muse_chat_link_moved(void) { link_moves++; }
+static int lan_moves;
+static void muse_lan_audio_moved(void) { lan_moves++; }   /* its mDNS name goes up again */
 static void wifi_mgr_log_signal(void) {}
 static int wifi_mgr_rssi(void) { return connected ? rssi_now : 0; }
-static bool wifi_mgr_find_nearer_ap(void) { roam_scans++; if (busy_after_scan) voice_busy = true; return nearer_ap; }
+static void scanned(void) { if (after_scan) after_scan(); }
+static bool wifi_mgr_look(wifi_hop_t *to) { to->gen = s_link_gen; roam_scans++; scanned(); return nearer_ap; }
+static bool wifi_mgr_look_in_call(wifi_hop_t *to) { to->gen = s_link_gen; looks++; scanned(); return nearer_ap; }
+static uint32_t quiet_ms; static int stall_looks;
+static uint32_t muse_voice_call_quiet_ms(void) { return quiet_ms; }
+static void audio_back(void) { quiet_ms = 40; }
+static bool wifi_mgr_look_past_stall(wifi_hop_t *to) { to->gen = s_link_gen; stall_looks++; scanned(); return nearer_ap; }
+static bool app_wifi_idle(void) { return !gate_busy; }
+static bool move_fails;
+static wifi_move_t app_wifi_roam(bool (*look)(wifi_hop_t *), bool (*still)(void)) {
+    wifi_hop_t to;
+    if (gate_busy || !still() || !look(&to) || !still()) return WIFI_MOVE_NONE;
+    if (move_fails) { connected = false; return WIFI_MOVE_DROPPED; }
+    hops++;
+    return WIFI_MOVE_DONE;
+}
+static const char *on_ssid = "s";   /* the network in use; ticks save "s" */
+static bool wifi_mgr_connected_ssid(char *ssid, size_t cap) { strlcpy(ssid, on_ssid, cap); return connected; }
+static int64_t joined_at = 1;
+static int64_t wifi_mgr_connected_at_us(void) { return joined_at; }
+static void joins_again(void) { joined_at++; }
+static void wifi_goes_off(void) { wifi_on = false; }
+static void editing_begins(void) { s_editing = true; }
+static void asked_again(void) { atomic_store(&s_call_ask, 8); }
+static void weak_link(int n, bool voice) {
+    for (int i = 0; i < n; i++) ticks[i] = (tick_t){ .on = true, .saved = true, .connected = true };
+    nticks = n; rssi_now = -84; nearer_ap = quiet_ticks = true; voice_busy = voice;
+}
+static void call_asks(void) { atomic_store(&s_call_ask, 7); }
 static void apply_tick(void) {
     tick_t *t = &ticks[at];
     wifi_on = t->on; s_ssid[0] = t->saved ? 's' : '\0';
@@ -222,7 +252,7 @@ static void xTaskNotifyWait(int a, unsigned b, uint32_t *pending, int wait) {
 }
 ''' + constants + "\n".join(function_source(glue, f) for f in (
             "static bool seen_in_scan_locked(", "static void op_wifi_set(", "static void op_wifi_join(",
-            "static void op_wifi_forget(")) + function_source(glue, "static bool save_saved(") + function_source(glue, "static void save_proxy(") + function_source(glue, "static void roam_poll(") + function_source(glue, "static void keeper_task(") + r'''
+            "static void op_wifi_forget(")) + function_source(glue, "static bool save_saved(") + function_source(glue, "static void save_proxy(") + function_source(glue, "static bool roam_still(") + function_source(glue, "static wifi_move_t roam_move(") + function_source(glue, "static bool look_past_stall(") + function_source(glue, "static void roam_poll(") + function_source(glue, "static void keeper_task(") + r'''
 static void run(void) {
     apply_tick();
     if (!setjmp(tick_end)) keeper_task(NULL);
@@ -327,32 +357,79 @@ int main(int argc, char **argv) {
         assert(creds_saves == 1 && forgets == 1 && !gate_held && !s_editing);
         break;
     }
-    case 15: // A weak link with a nearer access point: one scan, one move.
-    case 16: // The same during a turn or a call: no rejoin, one move that keeps the address.
-    case 17: // A turn that began while it scanned keeps the link it has.
-    case 18: // Nothing nearer: the link stays, and no scan every second.
-        for (int i = 0; i < 6; i++) ticks[i] = (tick_t){ .on = true, .saved = true, .connected = true };
-        nticks = 6; rssi_now = -84; nearer_ap = atoi(argv[1]) != 18;
-        voice_busy = atoi(argv[1]) == 16; busy_after_scan = atoi(argv[1]) == 17;
-        quiet_ticks = true; run();
-        assert(roam_scans == (atoi(argv[1]) == 16 ? 0 : 1));
-        assert(joins == (atoi(argv[1]) == 15 ? 1 : 0) && connected);
-        assert(atoi(argv[1]) == 17 || hops == (atoi(argv[1]) == 16 ? 1 : 0));
+    case 15: // A weak link with a nearer access point: one look, one move that keeps the address, no join.
+        weak_link(6, false); run();
+        assert(roam_scans == 1 && !looks && hops == 1 && link_moves == 1 && lan_moves == 1 && !joins && connected);
         break;
-    case 19: // A call about to start on a weak link: looks and moves at once, though the call has the radio.
+    case 16: // The same during a turn or a call: a look on a few channels.
+        weak_link(6, true); run();
+        assert(!roam_scans && looks == 1 && hops == 1 && link_moves == 1 && lan_moves == 1 && !joins && connected);
+        break;
+    case 17: // Nothing nearer: the link stays, and no scan every second.
+        weak_link(6, false); nearer_ap = false; run();
+        assert(roam_scans == 1 && !joins && !hops && !link_moves && connected);
+        break;
+    case 18: // The move fails: its reconnect is wifi_mgr's, no word of a move.
+        weak_link(3, false); move_fails = true; run();
+        assert(roam_scans == 1 && !joins && !hops && !link_moves);
+        break;
+    case 19: // A call about to start on a weak link: looks everywhere and moves at once, though the call has the radio.
+        weak_link(2, true); call_asks(); run();
+        assert(roam_scans == 1 && !looks && hops == 1 && !joins && !atomic_load(&s_call_ask));
+        break;
     case 20: // The same with nothing nearer: the call goes on where it is.
-        for (int i = 0; i < 2; i++) ticks[i] = (tick_t){ .on = true, .saved = true, .connected = true };
-        nticks = 2; rssi_now = -86; nearer_ap = atoi(argv[1]) == 19; voice_busy = true;
-        atomic_store(&s_call_look, true);
-        quiet_ticks = true; run();
-        assert(roam_scans == 1 && joins == (atoi(argv[1]) == 19 ? 1 : 0) && !atomic_load(&s_call_look));
+        weak_link(2, true); nearer_ap = false; call_asks(); run();
+        assert(roam_scans == 1 && !hops && !atomic_load(&s_call_ask));
         break;
     case 21: // The link is good by the time the ask is read (a move just ended): no look, the call goes on.
-        for (int i = 0; i < 2; i++) ticks[i] = (tick_t){ .on = true, .saved = true, .connected = true };
-        nticks = 2; rssi_now = -66; nearer_ap = true; voice_busy = true;
-        atomic_store(&s_call_look, true);
-        quiet_ticks = true; run();
-        assert(roam_scans == 0 && joins == 0 && !atomic_load(&s_call_look));
+        weak_link(2, true); rssi_now = -66; call_asks(); run();
+        assert(!roam_scans && !hops && !atomic_load(&s_call_ask));
+        break;
+    case 22: // Another call asked meanwhile: this pass doesn't take its ask.
+        weak_link(1, true); after_scan = asked_again; call_asks(); run();
+        assert(roam_scans == 1 && atomic_load(&s_call_ask) == 8);
+        break;
+    case 23: // Wi-Fi turned off or its settings opened while it looked: no move, with a turn on or not.
+        weak_link(6, true); after_scan = wifi_goes_off; run();
+        assert(looks && !hops && !joins && !link_moves);
+        break;
+    case 24:
+        weak_link(6, false); after_scan = editing_begins; run();
+        assert(roam_scans == 1 && !hops && !joins);
+        break;
+    case 25: // Setup has the operation gate: no look.
+        weak_link(6, true);
+        for (int i = 0; i < 6; i++) ticks[i].busy = true;
+        run();
+        assert(!looks && !hops && !joins);
+        break;
+    case 26: // On a saved network that isn't the first: the move stays on it.
+        weak_link(6, false); on_ssid = "other"; run();
+        assert(roam_scans == 1 && hops == 1 && !joins && connected);
+        break;
+    case 27: // Reconnected since the last look: its wait is over, so another once it's weak 3 times again.
+        weak_link(8, false); nearer_ap = false; after_scan = joins_again; run();
+        assert(roam_scans == 2);
+        break;
+    case 40: // A call on a good link hears nothing: the router is asked, and it moves off if that's silent.
+        weak_link(3, true); rssi_now = -60; quiet_ms = 5000; run();
+        assert(stall_looks == 1 && !looks && !roam_scans && hops == 1 && link_moves == 1 && lan_moves == 1 && !joins);
+        break;
+    case 41: // It answers: the link stays, asked again 3 s on, not every second.
+        weak_link(6, true); rssi_now = -60; quiet_ms = 5000; nearer_ap = false; run();
+        assert(stall_looks == 2 && !looks && !hops && !joins && connected);
+        break;
+    case 42: // Audio comes, or no call is on: it isn't asked.
+        weak_link(3, true); rssi_now = -60; quiet_ms = 200; run();
+        assert(!stall_looks && !hops);
+        break;
+    case 44: // Audio comes back during the look: it stays where it is.
+        weak_link(3, true); rssi_now = -60; quiet_ms = 5000; after_scan = audio_back; run();
+        assert(stall_looks == 1 && !hops && !link_moves && connected);
+        break;
+    case 43:
+        weak_link(3, false); rssi_now = -60; quiet_ms = 5000; run();
+        assert(!stall_looks && !hops);
         break;
     case 30: { // A saved network tapped before its new password is written: the password is written, then it's joined.
         op_wifi_set("Office", "new-pass");
@@ -490,7 +567,12 @@ int main(int argc, char **argv) {
                 self.run_case(case)
 
     def test_a_weak_link_moves_to_a_nearer_access_point_between_turns(self):
-        for case in (15, 16, 17, 18, 19, 20, 21):
+        for case in range(15, 28):
+            with self.subTest(case=case):
+                self.run_case(case)
+
+    def test_a_stalled_call_asks_the_router_whatever_the_signal(self):
+        for case in range(40, 45):
             with self.subTest(case=case):
                 self.run_case(case)
 

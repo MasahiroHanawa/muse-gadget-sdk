@@ -595,6 +595,7 @@ static int64_t live_call(const char *date = "Fri, 09 Oct 2026 06:35:58 GMT")
 static void serve_ending(int64_t media)
 {
     poll();
+    assert(!muse_voice_call_hangup_waits());   /* taken by that poll: the ending's own sends get their time */
     int64_t end = end_call_id();
     assert(end && is_open(end));
     head(end, 200);
@@ -1025,6 +1026,7 @@ static void audio_gaps(void)
     s_now += 40000;
     line(id, cavd(8000));
     s_now += 1200000;      /* the link stalls in the middle of the reply */
+    assert(muse_voice_call_quiet_ms() >= 1200);
     line(id, cavd(8000));
     s_now += 200000;       /* short: not one */
     line(id, cavd(0));
@@ -1211,11 +1213,23 @@ static void hang_up_while_connecting(void)
     assert(s_ops.empty() && !muse_voice_call_busy());
 }
 
-static int s_settle_left, s_settle_begins;
-static bool settle_fake(bool begin)
+static int s_settle_left, s_settle_begins, s_settle_ends;
+static bool settle_fake(muse_call_settle_t op)
 {
-    s_settle_begins += begin;
-    return s_settle_left-- > 0;
+    s_settle_begins += op == MUSE_CALL_SETTLE_BEGIN;
+    s_settle_ends += op == MUSE_CALL_SETTLE_END;
+    return op != MUSE_CALL_SETTLE_END && s_settle_left-- > 0;
+}
+
+/* Ends the call just placed, before Muse took it. */
+static void hang_up_now(void)
+{
+    int64_t id = media_id();
+    muse_voice_call_end();
+    serve_ending(id);
+    for (int i = 0; i < 1000 && muse_voice_call_busy(); i++) poll(1, 20000);
+    assert(!muse_voice_call_busy());
+    reset_world();
 }
 
 static void settle_gate(void)
@@ -1231,14 +1245,31 @@ static void settle_gate(void)
     muse_voice_call_end();
     poll();
     expect_event(MUSE_VOICE_CALL_EV_ENDED);
-    assert(s_ops.empty() && !muse_voice_call_busy() && s_settle_begins == 1);
+    assert(s_ops.empty() && !muse_voice_call_busy() && s_settle_begins == 1 && s_settle_ends == 1);
     s_settle_left = 2;
     muse_voice_call_start();
     poll();
     poll();
     assert(media_id() == 0);
     poll();
-    assert(media_id() != 0 && s_settle_begins == 2);
+    assert(media_id() != 0 && s_settle_begins == 2 && s_settle_ends == 1);   /* settled by itself: no word needed */
+    hang_up_now();
+    /* It never settles: the call goes after 12 s, and the look is told so. */
+    s_settle_left = 1000000;
+    muse_voice_call_start();
+    poll();
+    assert(media_id() == 0 && s_settle_begins == 3);
+    s_now += MUSE_VOICE_CALL_SETTLE_US;
+    poll();
+    assert(media_id() != 0 && s_settle_ends == 2);
+    hang_up_now();
+    /* Another start in its place is asked for anew; a push-to-talk one never waits, its words being held already. */
+    muse_voice_call_start();
+    poll();
+    assert(media_id() == 0 && s_settle_begins == 4);
+    muse_voice_call_start_ptt();
+    poll();
+    assert(media_id() != 0 && s_settle_begins == 4 && s_settle_ends == 3);
     muse_voice_call_set_settle(nullptr);
     print_ops("settle_gate");
 }

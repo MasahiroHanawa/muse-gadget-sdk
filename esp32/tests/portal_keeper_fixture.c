@@ -94,11 +94,11 @@ static int esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap) {
 static bool wifi_mgr_is_connected(void) { return connected; }
 /* Moving to a nearer access point is test_muse_wifi_keeper's: none here. */
 #include <stdatomic.h>
-static atomic_bool s_call_look;
+static atomic_uint s_call_ask;
 typedef int wifi_roam_t;
 static void wifi_roam_reset(wifi_roam_t *r) { *r = 0; }
 static void wifi_roam_wake(wifi_roam_t *r) { *r = 0; }
-static void roam_poll(wifi_roam_t *r) { (void)r; }
+static void roam_poll(wifi_roam_t *r, unsigned ask) { (void)r; (void)ask; }
 static void wifi_mgr_disconnect(void) { disconnects++; connected = false; }
 static bool app_wifi_nap(void) { wifi_mgr_disconnect(); return true; }
 static bool none_nearby_lately(void) { return false; }

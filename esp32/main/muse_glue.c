@@ -81,6 +81,9 @@
 #include "muse_local_press.h"
 #include "muse_passcode.h"
 #include "muse_lan_audio.h"
+#if CONFIG_MUSE_VIDEO_WIFI
+#include "muse_video_wifi.h"
+#endif
 #include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_settings.h"
@@ -761,65 +764,103 @@ static void save_proxy(int64_t *next_try) {
 }
 
 // Connected, but far from the access point: moves to a nearer one of the same
-// network (wifi_roam.h): with a new join between turns, without one during a
-// turn or a call, which a rejoin would cut. The keeper's once a second.
-// But a call about to be placed asks first (call_settle): its look goes at
-// once, whatever the waits, and the call waits for the move.
-static atomic_bool s_call_look;
-static atomic_bool s_bench_hop;   // the console's wifi.hop
-
-static void roam_poll(wifi_roam_t *roam) {
-    wifi_mgr_log_signal();
-    if (atomic_exchange(&s_bench_hop, false)) ESP_LOGI(TAG, "wifi.hop: %d", (int)wifi_mgr_hop_in_place());
-    bool asked = atomic_load(&s_call_look);
-    bool live = muse_voice_wifi_busy() && !asked;
-    bool busy = s_scanning || s_editing;
-    int rssi = wifi_mgr_rssi();
-    bool due = wifi_roam_due(roam, rssi, busy, esp_timer_get_time());
-    if (asked ? busy : !due) return;
-    // The ask came while a move was under way, and that move fixed the link.
-    if (asked && rssi < 0 && rssi >= WIFI_ROAM_WEAK_RSSI) return;
-    if (live) {   // a rejoin would cut the call: a move that keeps the address, or none
-        wifi_move_t r = wifi_mgr_move_keeping_link();
-        if (r == WIFI_MOVE_DONE) {
-            ESP_LOGI(TAG, "moved during a call: %d dBm now", wifi_mgr_rssi());
-#if CONFIG_MUSE_VOICE_SESSION
-            muse_chat_link_moved();
+// network (wifi_roam.h), its address and connections kept, so a turn or a call
+// goes on over it. The keeper's once a second. During one it looks on a few
+// channels only; but a call about to be placed asks first (call_settle), and
+// waits for a look on all of them, whatever the waits, and the move.
+static atomic_uint s_call_ask;   // the start that asks, 0 none (any more)
+#if CONFIG_MUSE_WALK_TEST
+static atomic_bool s_bench_hop;  // the console's wifi.hop
 #endif
-        }
-        wifi_roam_live_looked(roam, r == WIFI_MOVE_DONE, wifi_mgr_rssi(), esp_timer_get_time());
-        return;
-    }
-    if (asked) ESP_LOGI(TAG, "a call on a weak link: looking for a nearer access point first");
-    bool nearer = wifi_mgr_find_nearer_ap();
-    // The scan took seconds: a turn may have begun, or Wi-Fi been turned off.
-    if (nearer && ((muse_voice_wifi_busy() && !atomic_load(&s_call_look)) || s_editing || s_nap ||
-                   !muse_settings_wifi_on())) return;
-    if (nearer) {
-        ESP_LOGI(TAG, "moving to a nearer access point");
-        s_joining = true;
-        app_wifi_join_t r = app_wifi_join_saved(CONNECT_TIMEOUT_MS, false);
-        s_joining = false;
-        if (r == APP_WIFI_JOINED) {
-            ESP_LOGI(TAG, "moved: %d dBm now", wifi_mgr_rssi());
-            wifi_roam_reset(roam);
-        }
-    }
-    // Also after a move: whatever it reads there, no scan again right away.
-    wifi_roam_none(roam, muse_state_asleep(), esp_timer_get_time());
+
+// What the person has asked for since still leaves the connection as it is.
+static bool roam_still(void) {
+    return muse_settings_wifi_on() && !s_nap && !s_editing;
 }
 
-#if CONFIG_MUSE_REALTIME_VOICE
+// A look and a move; what runs over Wi-Fi hears of one that was kept.
+static wifi_move_t roam_move(bool (*look)(wifi_hop_t *to)) {
+    wifi_move_t r = app_wifi_roam(look, roam_still);
+    if (r != WIFI_MOVE_DONE) return r;
+#if CONFIG_MUSE_VOICE_SESSION
+    muse_chat_link_moved();
+#endif
+    muse_lan_audio_moved();
+#if CONFIG_MUSE_VIDEO_WIFI
+    muse_video_wifi_moved();
+#endif
+    return r;
+}
+
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_GADGET_BLE_STANDALONE
+// The look takes a second or two: audio back by then, the link is fine as it
+// is. Asked before the move only; during it, audio back means it worked.
+static bool look_past_stall(wifi_hop_t *to) {
+    return wifi_mgr_look_past_stall(to) && muse_voice_call_quiet_ms() >= WIFI_ROAM_STALL_MS;
+}
+#endif
+
+static void roam_poll(wifi_roam_t *roam, unsigned ask) {
+    static char last[MUSE_SSID_MAX + 1];
+    static int64_t last_at_us;
+    wifi_mgr_log_signal();
+#if CONFIG_MUSE_WALK_TEST
+    if (atomic_exchange(&s_bench_hop, false)) {
+        int r = (int)roam_move(wifi_mgr_hop_here);
+        ESP_LOGI(TAG, "wifi.hop: %d", r);
+    }
+#endif
+    char ssid[MUSE_SSID_MAX + 1];
+    if (!wifi_mgr_connected_ssid(ssid, sizeof(ssid))) return;
+    int64_t at_us = wifi_mgr_connected_at_us();   // a move leaves it as it is
+    if (strcmp(ssid, last) != 0 || at_us != last_at_us) wifi_roam_reset(roam);
+    strlcpy(last, ssid, sizeof(last));
+    last_at_us = at_us;
+    bool live = muse_voice_wifi_busy() && !ask;
+    bool busy = s_scanning || s_editing || !app_wifi_idle();
+    int rssi = wifi_mgr_rssi();
+    bool due = wifi_roam_due(roam, rssi, busy, esp_timer_get_time());
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_GADGET_BLE_STANDALONE
+    // Not weak, or none stronger lately, but the call's audio stays away: the
+    // access point may have lost its own way to the router.
+    if (live && !due && wifi_roam_stalled(roam, muse_voice_call_quiet_ms(), busy, esp_timer_get_time())) {
+        if (roam_move(look_past_stall) == WIFI_MOVE_DONE) {
+            ESP_LOGI(TAG, "moved off an access point that led nowhere: %d dBm now", wifi_mgr_rssi());
+            wifi_roam_live_looked(roam, true, wifi_mgr_rssi(), esp_timer_get_time());
+        }
+        return;
+    }
+#endif
+    if (ask ? busy : !due) return;
+    // The ask came while a move was under way, and that move fixed the link.
+    if (ask && rssi < 0 && rssi >= WIFI_ROAM_WEAK_RSSI) return;
+    if (ask) ESP_LOGI(TAG, "a call on a weak link: looking for a nearer access point first");
+    wifi_move_t r = roam_move(live ? wifi_mgr_look_in_call : wifi_mgr_look);
+    if (r == WIFI_MOVE_DONE) {
+        ESP_LOGI(TAG, "moved to a nearer access point: %d dBm now", wifi_mgr_rssi());
+    }
+    if (live) {
+        wifi_roam_live_looked(roam, r == WIFI_MOVE_DONE, wifi_mgr_rssi(), esp_timer_get_time());
+    } else {   // also after a move: whatever it reads there, no look again right away
+        wifi_roam_none(roam, muse_state_asleep(), esp_timer_get_time());
+    }
+}
+
+#if CONFIG_MUSE_REALTIME_VOICE && !CONFIG_MUSE_GADGET_BLE_STANDALONE
 // muse_voice_call_set_settle: true while the keeper looks and moves. A good
 // link, or none, never waits. The session task's, about every 20 ms.
-static bool call_settle(bool begin) {
-    if (begin) {
+static bool call_settle(muse_call_settle_t op) {
+    static unsigned asks;
+    if (op == MUSE_CALL_SETTLE_END) {
+        atomic_store(&s_call_ask, 0);
+    } else if (op == MUSE_CALL_SETTLE_BEGIN) {
         int rssi = wifi_mgr_rssi();
         bool look = rssi < WIFI_ROAM_WEAK_RSSI && !WIFI_OVERRIDE;
-        atomic_store(&s_call_look, look);
+        if (look && !++asks) asks = 1;
+        atomic_store(&s_call_ask, look ? asks : 0);
         if (look) keeper_kick(KEEP_WIFI);
     }
-    return atomic_load(&s_call_look);
+    return atomic_load(&s_call_ask) != 0;
 }
 #endif
 
@@ -841,7 +882,7 @@ static void keeper_task(void *arg) {
     bool napped = false;
     bool wifi_stopped = false;
     uint32_t retry = 0;   // changes the setup operation gate kept from being written
-    wifi_roam_t roam;
+    wifi_roam_t roam = {0};
     wifi_roam_reset(&roam);
     bool setup_done = config_setup_complete();
     if (setup_done && muse_settings_ble_on()) {
@@ -942,9 +983,10 @@ static void keeper_task(void *arg) {
             away_backoff = AWAY_MIN_US;
             s_away = false;
             if (pending & KEEP_WIFI) wifi_roam_wake(&roam);
-            bool look = atomic_load(&s_call_look);
-            if (!WIFI_OVERRIDE) roam_poll(&roam);
-            if (look) atomic_store(&s_call_look, false);   // looked, moved or not: the call goes on
+            unsigned ask = atomic_load(&s_call_ask);
+            if (!WIFI_OVERRIDE) roam_poll(&roam, ask);
+            // Looked, moved or not: that call goes on (one asked since has its own look).
+            if (ask) atomic_compare_exchange_strong(&s_call_ask, &ask, 0);
         } else if (!WIFI_OVERRIDE && !s_editing && esp_timer_get_time() >= next_try) {
             // NVS has Muse's changes (s_editing is clear), so Link joins from
             // the same list the settings show.

@@ -369,8 +369,12 @@ if(CONFIG_HOMEHUB_FAST_GCM)
 endif()
 
 # wifi_mgr.c keeps the address through a move between access points (hop_to()):
-# the default handler's netif-down goes through it.
-if(CONFIG_MUSE_REALTIME_VOICE AND CONFIG_SOC_WIFI_SUPPORTED)
+# the default handler's netif-down goes through it. Only where Muse's keeper
+# runs, which makes the moves: never a BLE-only gadget, whose image has no
+# Wi-Fi stack for it to pull in.
+if(CONFIG_MUSE_ENABLED AND CONFIG_SOC_WIFI_SUPPORTED
+   AND NOT CONFIG_MUSE_GADGET_BLE_STANDALONE)
+    target_sources(${COMPONENT_LIB} PRIVATE "wifi_gateway.c")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE "WIFI_MGR_HOP=1")
     target_link_libraries(${COMPONENT_LIB} INTERFACE
         "-Wl,--wrap=esp_netif_action_disconnected"

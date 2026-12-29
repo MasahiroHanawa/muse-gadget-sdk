@@ -436,6 +436,13 @@ static void start_mdns(void)
     announce_update();
 }
 
+void muse_video_wifi_moved(void)
+{
+    if (s_mdns_up) {   /* mDNS took the leave for a drop, and no address event follows */
+        mdns_netif_action(esp_netif_get_handle_from_ifkey("WIFI_STA_DEF"), MDNS_EVENT_ENABLE_IP4);
+    }
+}
+
 static int listen_socket(void)
 {
     int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);

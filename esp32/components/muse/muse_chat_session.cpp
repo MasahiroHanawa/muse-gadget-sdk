@@ -630,6 +630,12 @@ static constexpr bool kNoNet = true;
 static constexpr bool kNoNet = false;
 #endif
 
+#if CONFIG_MUSE_REALTIME_VOICE
+/* When a transfer first found a call's hang-up waiting; 0: none waits. One frame is many transfers, so it's kept over
+ * all of them, until the call's poll takes the hang-up. */
+static int64_t s_hangup_us;
+#endif
+
 /* Moves to another access point that kept the connections (muse_chat_link_moved()). */
 static std::atomic<uint32_t> s_link_moves{0};
 
@@ -642,11 +648,11 @@ extern "C" void muse_chat_link_moved(void)
  * How long a transfer under way may wait. Given a `by`, until then. Ordinary session traffic: IO_TIMEOUT_US, but
  * - a stall that began on a weak link gets IO_TIMEOUT_US again once Wi-Fi has moved to a nearer access point (the
  *   peer's next retransmission can be many seconds off by then), IO_MOVED_MAX_US in all;
- * - a hang-up can't be taken while the session waits here, so past IO_HANGUP_US it ends the wait: the connection
- *   goes, and the end-call follows on the next one.
+ * - a hang-up can't be taken while the session waits here, so IO_HANGUP_US after the first transfer found it waiting
+ *   it ends the wait, whatever trickles in meanwhile: the connection goes, and the end-call follows on the next one.
  */
 struct io_wait_t {
-    int64_t start, deadline, hangup_us;
+    int64_t start, deadline;
     uint32_t moves;
     bool fixed;
 };
@@ -654,7 +660,7 @@ struct io_wait_t {
 static io_wait_t io_wait_begin(int64_t by)
 {
     int64_t now = now_us();
-    return { now, by ? by : now + IO_TIMEOUT_US, 0, s_link_moves.load(), by != 0 };
+    return { now, by ? by : now + IO_TIMEOUT_US, s_link_moves.load(), by != 0 };
 }
 
 static bool io_wait_over(io_wait_t *w)
@@ -671,10 +677,10 @@ static bool io_wait_over(io_wait_t *w)
     }
 #if CONFIG_MUSE_REALTIME_VOICE
     if (!muse_voice_call_hangup_waits()) {
-        w->hangup_us = 0;
-    } else if (!w->hangup_us) {
-        w->hangup_us = now;
-    } else if (now - w->hangup_us >= IO_HANGUP_US) {
+        s_hangup_us = 0;
+    } else if (!s_hangup_us) {
+        s_hangup_us = now;
+    } else if (now - s_hangup_us >= IO_HANGUP_US) {
         ESP_LOGW(TAG, "stalled for %d ms, hung up", (int)((now - w->start) / 1000));
         return true;
     }
@@ -4921,7 +4927,11 @@ static void chat_task(void *arg)
             }
         }
 #if CONFIG_MUSE_REALTIME_VOICE
-        if (!muse_voice_call_poll()) {
+        bool call_ok = muse_voice_call_poll();
+        if (!muse_voice_call_hangup_waits()) {
+            s_hangup_us = 0;   /* taken: the end-call's sends get their time */
+        }
+        if (!call_ok) {
             drop_connection("call send failed");
             continue;
         }

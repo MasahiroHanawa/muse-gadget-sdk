@@ -24,3 +24,5 @@
 
 /* Starts the server task; it waits for Wi-Fi by itself. Once, from Muse's start. */
 void muse_video_wifi_start(void);
+/* The station moved to another access point and kept its address: the mDNS name goes up again. */
+void muse_video_wifi_moved(void);

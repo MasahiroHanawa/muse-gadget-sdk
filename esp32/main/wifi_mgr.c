@@ -35,6 +35,9 @@
 #include "freertos/timers.h"
 
 #include "link_events.h"
+#if WIFI_MGR_HOP
+#include "wifi_gateway.h"
+#endif
 
 static const char *TAG = "link.wifi";
 
@@ -44,8 +47,10 @@ static const char *TAG = "link.wifi";
 #define BIT_FAIL        BIT1
 #define BIT_GOT_IP      BIT2
 #define BIT_CANCEL      BIT3    // wifi_mgr_cancel_join()
-#define BIT_HOP_LEFT    BIT5    // hop_to(): the station left, or an attempt failed
-#define BIT_HOP_ON      BIT6    // hop_to(): associated with the new access point
+#define BIT_HOP_LEFT    BIT5    // hop_to(): off the air: the station left, or an attempt failed
+#define BIT_HOP_ON      BIT6    // hop_to(): associated with the access point asked for, still
+#define BIT_HOP_STOP    BIT7    // hop_to(): a disconnect or connect wants the station (new_link_gen())
+#define BIT_HOP_DONE    BIT8    // hop_end_handler() has settled how it ended
 #define BIT_SCAN_DONE   BIT4    // the scan wifi_mgr_scan_keeping() waits on ended (s_scan_status)
 
 // How long a scan may take before it's stopped: every channel at 120 ms, under
@@ -101,20 +106,35 @@ static atomic_uint s_scan_status = ATOMIC_VAR_INIT(0);
 // Not joined or joining: nothing for wifi_mgr_connect() to tear down first.
 static atomic_bool s_sta_idle = ATOMIC_VAR_INIT(true);
 static int s_retry = 0;
-// Channels (bit n) a scan heard one of its kept networks on, since boot.
-static atomic_uint s_kept_channels = ATOMIC_VAR_INIT(0);
 #if WIFI_MGR_HOP
 // Moving to another access point of the network with the address kept
 // (hop_to()): ESP-IDF's own handler would take the interface down at the
-// disconnect, and every connection with it. Same network, same router, so the
-// address stays good, as ESP-IDF's roaming app has it
-// (ESP_WIFI_ROAMING_IP_RENEW_SKIP). The linker sends its call here
-// (main/CMakeLists.txt); at the association the interface is already up.
+// disconnect, and every connection with it. The linker sends its call here
+// (main/CMakeLists.txt); at the association the interface is already up. The
+// address stays only once the same router has answered there
+// (wifi_gateway.h): the same name can be another network's.
+//
+// Each disconnect is held back or not once, here, where ESP-IDF's handler
+// comes before event_handler(), which goes by the same answer (s_drop_held,
+// the event loop's alone). How a hop ends is the event loop's to settle too
+// (hop_end_handler()), in order with whatever drop comes meanwhile.
 static atomic_bool s_hopping = ATOMIC_VAR_INIT(false);
+static bool s_drop_held;
+static uint8_t s_hop_bssid[6];   // the one it moves to: written before s_hopping
+static struct {
+    unsigned gen;   // the s_link_gen it moved for
+    bool good;      // on, and the same router answered
+    bool kept;      // hop_end_handler()'s answer, before BIT_HOP_DONE
+} s_hop_end;        // hop_settle()'s: one at a time
+static ESP_EVENT_DEFINE_BASE(WIFI_MGR_EVENT);
+enum { WIFI_MGR_EVENT_HOP_END };
 void __real_esp_netif_action_disconnected(void *netif, esp_event_base_t base, int32_t id, void *data);
 void __wrap_esp_netif_action_disconnected(void *netif, esp_event_base_t base, int32_t id, void *data);
 void __wrap_esp_netif_action_disconnected(void *netif, esp_event_base_t base, int32_t id, void *data) {
-    if (netif == s_sta_netif && atomic_load(&s_hopping)) return;
+    if (netif == s_sta_netif) {
+        s_drop_held = atomic_load(&s_hopping);
+        if (s_drop_held) return;
+    }
     __real_esp_netif_action_disconnected(netif, base, id, data);
 }
 #endif
@@ -356,6 +376,112 @@ bool wifi_mgr_has_cached_ap(const char *ssid, wifi_known_auth_t auth, int min_rs
     portEXIT_CRITICAL(&s_bssid_lock);
     return found;
 }
+
+// Another access point of the network in use, as the scans of one look heard
+// it (scan_watching()): the strongest a join of its kind can take, never one
+// only the cache remembers.
+typedef struct {
+    char ssid[SSID_MAX + 1];
+    wifi_known_auth_t auth;
+    uint8_t in_use[6];
+    bool heard;      // the rest is it; never one a move just failed at (hop_avoided())
+    uint8_t bssid[6];
+    int8_t rssi;
+    uint8_t channel;
+    uint8_t authmode;
+} near_ap_t;
+static int scan_watching(wifi_scan_entry_t *out, int max_entries, uint8_t channel,
+                         const char *target_ssid, const char *const *keep, int n_keep, near_ap_t *watch);
+
+#if WIFI_MGR_HOP
+// The channels (1 to 13) scans heard a kept network on, and when, so a look
+// during a call goes there first. The network heard least recently makes room.
+#define NET_CHANNELS 4
+#define CHANNEL_KNOWN_US (12LL * 3600 * 1000 * 1000)   // routers change theirs now and then
+static struct {
+    char ssid[SSID_MAX + 1];
+    int64_t at_us[14];   // 0: never
+    int64_t last_us;
+} s_net_channels[NET_CHANNELS];   // under s_bssid_lock
+
+static void note_channel(const char *ssid, uint8_t channel) {
+    if (channel < 1 || channel > 13) return;
+    int64_t now = esp_timer_get_time() + 1;   // never 0
+    portENTER_CRITICAL(&s_bssid_lock);
+    int at = -1, room = 0;
+    for (int i = 0; i < NET_CHANNELS && at < 0; i++) {
+        if (s_net_channels[i].last_us && strcmp(s_net_channels[i].ssid, ssid) == 0) at = i;
+        else if (s_net_channels[i].last_us < s_net_channels[room].last_us) room = i;
+    }
+    if (at < 0) {
+        at = room;
+        memset(&s_net_channels[at], 0, sizeof(s_net_channels[at]));
+        strlcpy(s_net_channels[at].ssid, ssid, sizeof(s_net_channels[at].ssid));
+    }
+    s_net_channels[at].at_us[channel] = s_net_channels[at].last_us = now;
+    portEXIT_CRITICAL(&s_bssid_lock);
+}
+
+static uint32_t known_channels(const char *ssid) {
+    uint32_t known = 0;
+    int64_t now = esp_timer_get_time() + 1;
+    portENTER_CRITICAL(&s_bssid_lock);
+    for (int i = 0; i < NET_CHANNELS; i++) {
+        if (!s_net_channels[i].last_us || strcmp(s_net_channels[i].ssid, ssid) != 0) continue;
+        for (int ch = 1; ch <= 13; ch++) {
+            int64_t at = s_net_channels[i].at_us[ch];
+            if (at && now - at < CHANNEL_KNOWN_US) known |= 1u << ch;
+        }
+    }
+    portEXIT_CRITICAL(&s_bssid_lock);
+    return known;
+}
+
+// Access points a move failed at: left alone for a while, or a call on a weak
+// link would be cut there again and again. Briefly at first, as a weak stretch
+// fails a move to a good one too; twice as long each time it fails again; the
+// longest at once for one that leads to another router. The oldest makes room.
+// The keeper's alone, as moves are.
+#define HOP_AVOID 4
+#define HOP_AVOID_MIN_US (30LL * 1000 * 1000)
+#define HOP_AVOID_US (10LL * 60 * 1000 * 1000)
+static struct { uint8_t bssid[6]; int64_t until_us, wait_us; } s_hop_avoid[HOP_AVOID];   // wait_us 0: none
+
+static void hop_avoid(const uint8_t bssid[6], bool other_router) {
+    int64_t now = esp_timer_get_time(), wait = HOP_AVOID_MIN_US;
+    int at = 0;
+    for (int i = 0; i < HOP_AVOID; i++) {
+        if (s_hop_avoid[i].wait_us && memcmp(s_hop_avoid[i].bssid, bssid, 6) == 0) {
+            at = i;
+            if (now - s_hop_avoid[i].until_us < HOP_AVOID_US) wait = s_hop_avoid[i].wait_us * 2;
+            break;
+        }
+        if (s_hop_avoid[i].until_us < s_hop_avoid[at].until_us) at = i;
+    }
+    if (other_router || wait > HOP_AVOID_US) wait = HOP_AVOID_US;
+    memcpy(s_hop_avoid[at].bssid, bssid, 6);
+    s_hop_avoid[at].wait_us = wait;
+    s_hop_avoid[at].until_us = now + wait;
+}
+
+// A move there worked: what failed before says nothing any more.
+static void hop_welcome(const uint8_t bssid[6]) {
+    for (int i = 0; i < HOP_AVOID; i++) {
+        if (memcmp(s_hop_avoid[i].bssid, bssid, 6) == 0) memset(&s_hop_avoid[i], 0, sizeof(s_hop_avoid[i]));
+    }
+}
+
+static bool hop_avoided(const uint8_t bssid[6]) {
+    for (int i = 0; i < HOP_AVOID; i++) {
+        if (memcmp(s_hop_avoid[i].bssid, bssid, 6) == 0 && esp_timer_get_time() < s_hop_avoid[i].until_us) return true;
+    }
+    return false;
+}
+#else
+static void note_channel(const char *ssid, uint8_t channel) { (void)ssid; (void)channel; }
+static bool hop_avoided(const uint8_t bssid[6]) { (void)bssid; return false; }
+#endif
+
 static struct {
     char ssid[33];
     uint8_t channel;
@@ -376,25 +502,42 @@ static bool keep_connected(void) {
 static unsigned new_link_gen(void) {
     xSemaphoreTake(s_reconnect_mutex, portMAX_DELAY);
     unsigned gen = atomic_fetch_add(&s_link_gen, 1) + 1;
+#if WIFI_MGR_HOP
+    xEventGroupSetBits(s_events, BIT_HOP_STOP);   // a move under way ends here
+#endif
     xSemaphoreGive(s_reconnect_mutex);
     return gen;
 }
 
+// A reconnect of s_armed_gen is to come: a second drop of the same outage (a
+// failed move's own disconnect, late) neither puts it off nor lengthens the
+// next wait.
+static atomic_bool s_reconnect_waits;
+
 static void reconnect_timer_cb(TimerHandle_t t) {
     // Held: a disconnect or connect is starting a new generation, which this
     // reconnect isn't of.
-    if (xSemaphoreTake(s_reconnect_mutex, 0) != pdTRUE) return;
+    if (xSemaphoreTake(s_reconnect_mutex, 0) != pdTRUE) {
+        xTimerChangePeriod(t, pdMS_TO_TICKS(100), 0);   // or a move is starting: asked again, by the check below
+        return;
+    }
     if (atomic_load(&s_armed_gen) != atomic_load(&s_link_gen)
         || atomic_load_explicit(&s_connect_pending, memory_order_acquire)) {
         // Asked for before a disconnect or connect (the timer started again
         // by a wait below or a drop's schedule from before it), or a connect
         // has the radio: nothing to do.
-    } else if (atomic_load(&s_scanning)) {
+        atomic_store(&s_reconnect_waits, false);
+    } else if (atomic_load(&s_scanning)
+#if WIFI_MGR_HOP
+               || atomic_load(&s_hopping)   // the station is the move's until it's settled
+#endif
+               ) {
         // A connect ends a scan in progress (the driver cancels it): this one
         // waits for the scan instead, which takes seconds at most.
         xTimerChangePeriod(t, pdMS_TO_TICKS(500), 0);
     } else {
         ESP_LOGI(TAG, "reconnect attempt (post-association)");
+        atomic_store(&s_reconnect_waits, false);
         atomic_store(&s_sta_idle, false);
         esp_wifi_connect();
     }
@@ -403,8 +546,11 @@ static void reconnect_timer_cb(TimerHandle_t t) {
 
 static TimerHandle_t s_reconnect_timer = NULL;
 
+// The event loop's alone, as every drop is.
 static void schedule_reconnect(unsigned gen) {
+    if (atomic_load(&s_reconnect_waits) && atomic_load(&s_armed_gen) == gen) return;
     atomic_store(&s_armed_gen, gen);
+    atomic_store(&s_reconnect_waits, true);
     if (!s_reconnect_timer) {
         s_reconnect_timer = xTimerCreate("wifi_rcn",
                                          pdMS_TO_TICKS(s_reconnect_backoff_ms),
@@ -413,7 +559,7 @@ static void schedule_reconnect(unsigned gen) {
         xTimerChangePeriod(s_reconnect_timer,
                            pdMS_TO_TICKS(s_reconnect_backoff_ms), 0);
     }
-    xTimerStart(s_reconnect_timer, 0);
+    if (xTimerStart(s_reconnect_timer, 0) != pdTRUE) atomic_store(&s_reconnect_waits, false);
     ESP_LOGI(TAG, "reconnect scheduled in %dms", s_reconnect_backoff_ms);
 
     // Exponential backoff, capped.
@@ -615,7 +761,10 @@ static void event_handler(void *arg, esp_event_base_t base,
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
         note_associated((const wifi_event_sta_connected_t *)data);
 #if WIFI_MGR_HOP
-        if (atomic_load(&s_hopping)) xEventGroupSetBits(s_events, BIT_HOP_ON);
+        if (atomic_load(&s_hopping) && data
+            && memcmp(((const wifi_event_sta_connected_t *)data)->bssid, s_hop_bssid, sizeof(s_hop_bssid)) == 0) {
+            xEventGroupSetBits(s_events, BIT_HOP_ON);
+        }
 #endif
         if (s_connecting) {
             // Joined: the network is there and took the password, whatever an
@@ -629,7 +778,9 @@ static void event_handler(void *arg, esp_event_base_t base,
         ESP_LOGW(TAG, "station disconnected reason=%u rssi=%d",
                  ev ? ev->reason : 0, ev ? ev->rssi : 0);
 #if WIFI_MGR_HOP
-        if (atomic_load(&s_hopping)) {   // hop_to() goes on from here
+        xEventGroupClearBits(s_events, BIT_HOP_ON);
+        if (s_drop_held) {   // hop_to() goes on from here
+            s_drop_held = false;
             cache_disconnect_rssi(ev);
             atomic_store(&s_sta_idle, true);
             xEventGroupSetBits(s_events, BIT_HOP_LEFT);
@@ -678,13 +829,16 @@ static void event_handler(void *arg, esp_event_base_t base,
             if (event) unpin_bssid(event->reason);
             schedule_reconnect(atomic_load(&s_kept_gen));
         }
+#if WIFI_MGR_HOP
+        xEventGroupSetBits(s_events, BIT_HOP_LEFT);   // a move that began as this drop came in: too late, it's down
+#endif
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "got IP " IPSTR, IP2STR(&ev->ip_info.ip));
         cache_connected_ap();
-        atomic_store(&s_got_ip_us, esp_timer_get_time());
         if (!s_has_ip) {
             s_has_ip = true;
+            atomic_store(&s_got_ip_us, esp_timer_get_time());
             note_link_up();
             if (s_ip_lost_us) {
                 link_events_record(LINK_EVENT_WIFI_UP, "got IP after %llus without Wi-Fi",
@@ -712,6 +866,36 @@ static void scan_done_handler(void *arg, esp_event_base_t base, int32_t id, void
     xEventGroupSetBits(s_events, BIT_SCAN_DONE);
 }
 
+#if WIFI_MGR_HOP
+// How a move ended (s_hop_end). Good: kept only if it's still on the access
+// point it asked for, for the connection it moved; if not, it's still a move,
+// and hop_to() takes the station down before it says so here. Otherwise a
+// drop: what the disconnects held back would have done, once, and the
+// reconnect as after any other. No call to the driver from here: it may wait
+// for room in this loop's queue.
+static void hop_end_handler(void *arg, esp_event_base_t base, int32_t id, void *data) {
+    (void)arg; (void)base; (void)id; (void)data;
+    if (s_hop_end.good) {
+        s_hop_end.kept = wifi_mgr_is_connected() && atomic_load(&s_link_gen) == s_hop_end.gen
+                         && (xEventGroupGetBits(s_events) & BIT_HOP_ON) != 0;
+        if (s_hop_end.kept) atomic_store(&s_hopping, false);
+    } else {
+        s_hop_end.kept = false;
+        atomic_store(&s_hopping, false);
+        __real_esp_netif_action_disconnected(s_sta_netif, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
+        if (s_has_ip) {
+            s_has_ip = false;
+            note_link_down();
+            s_ip_lost_us = esp_timer_get_time();
+            link_events_record(LINK_EVENT_WIFI_DOWN, "move to a nearer access point failed");
+        }
+        xEventGroupClearBits(s_events, BIT_CONNECTED | BIT_GOT_IP);
+        if (keep_connected()) schedule_reconnect(atomic_load(&s_kept_gen));
+    }
+    xEventGroupSetBits(s_events, BIT_HOP_DONE);
+}
+#endif
+
 void wifi_mgr_init(void) {
     if (s_inited) return;
     s_events = xEventGroupCreate();
@@ -733,6 +917,10 @@ void wifi_mgr_init(void) {
         WIFI_EVENT, WIFI_EVENT_SCAN_DONE, &scan_done_handler, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(
         IP_EVENT, IP_EVENT_STA_GOT_IP, &event_handler, NULL, NULL));
+#if WIFI_MGR_HOP
+    ESP_ERROR_CHECK(esp_event_handler_instance_register(
+        WIFI_MGR_EVENT, WIFI_MGR_EVENT_HOP_END, &hop_end_handler, NULL, NULL));
+#endif
 
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
@@ -1050,147 +1238,287 @@ void wifi_mgr_log_signal(void) {
     ESP_LOGI(TAG, "signal %d dBm, access point ..%02x:%02x ch%d", ap.rssi, ap.bssid[4], ap.bssid[5], ap.primary);
 }
 
-// The strongest other access point of the network in use worth moving to, from
-// a scan of these channels (bit n: channel n; 0: all of them). live: during a call.
-static bool nearer_ap(uint32_t channels, bool live, bssid_cache_entry_t *to) {
+#if WIFI_MGR_HOP
+// The kind of join the station is configured for (wifi_mgr_connect()'s
+// threshold, or wifi_mgr_require_wpa3()'s since): what an access point has to
+// take, whatever the one in use does.
+static bool sta_join_auth(wifi_known_auth_t *auth) {
+    wifi_config_t wc;
+    sta_cfg_lock();
+    bool ok = esp_wifi_get_config(WIFI_IF_STA, &wc) == ESP_OK;
+    sta_cfg_unlock();
+    wifi_auth_mode_t floor = ok ? wc.sta.threshold.authmode : WIFI_AUTH_OPEN;
+    memset(&wc, 0, sizeof(wc));   // holds the password
+    *auth = floor == WIFI_AUTH_OPEN ? WIFI_KNOWN_AUTH_OPEN
+            : floor == WIFI_AUTH_OWE ? WIFI_KNOWN_AUTH_OWE
+            : floor == WIFI_AUTH_WPA3_PSK ? WIFI_KNOWN_AUTH_SAE : WIFI_KNOWN_AUTH_PSK;
+    return ok;
+}
+
+// The strongest other access point of the network in use worth moving to,
+// heard by a scan of these channels just now (n 0: one of all of them). live:
+// during a call. stalled: the one in use leads nowhere, so any will do that is
+// strong enough at all.
+static bool nearer_ap(const uint8_t *channels, int n, bool live, bool stalled, near_ap_t *near) {
+    memset(near, 0, sizeof(*near));
     wifi_ap_record_t ap;
-    char ssid[SSID_MAX + 1];
-    if (!wifi_mgr_connected_ssid(ssid, sizeof(ssid))) return false;
+    if (!wifi_mgr_connected_ssid(near->ssid, sizeof(near->ssid)) || esp_wifi_sta_get_ap_info(&ap) != ESP_OK
+        || !sta_join_auth(&near->auth)) {
+        return false;
+    }
+    memcpy(near->in_use, ap.bssid, sizeof(near->in_use));
     wifi_scan_entry_t one;
-    const char *keep[] = { ssid };
-    int heard = 0;
-    for (int ch = channels ? 1 : 0; ch <= (channels ? 13 : 0); ch++) {
-        if (channels && !(channels >> ch & 1)) continue;
+    const char *keep[] = { near->ssid };
+    for (int i = 0; i < (n ? n : 1); i++) {
         // No name in the probe; the network in use is kept however crowded it is.
-        if (wifi_mgr_scan_keeping(&one, 1, (uint8_t)ch, NULL, keep, 1) < 0) return false;
+        if (scan_watching(&one, 1, n ? channels[i] : 0, NULL, keep, 1, near) < 0) return false;
         // Read after the scan: the gadget may have moved, or dropped, meanwhile.
         if (!wifi_mgr_is_connected() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK
-            || strncmp((const char *)ap.ssid, ssid, SSID_MAX) != 0) {
+            || strncmp((const char *)ap.ssid, near->ssid, SSID_MAX) != 0
+            || memcmp(ap.bssid, near->in_use, sizeof(ap.bssid)) != 0) {
             return false;
         }
-        portENTER_CRITICAL(&s_bssid_lock);
-        int k = cached_ap_locked(ssid, ap_kind((uint8_t)ap.authmode));
-        if (k >= 0 && memcmp(s_bssid_cache[k].bssid, ap.bssid, sizeof(ap.bssid)) != 0
-            && (!channels || s_bssid_cache[k].channel == ch) && (!heard || s_bssid_cache[k].rssi > heard)) {
-            *to = s_bssid_cache[k];
-            heard = to->rssi;
-        }
-        portEXIT_CRITICAL(&s_bssid_lock);
     }
-    bool better = heard < 0 && wifi_roam_better(ap.rssi, heard, live);
+    bool better = near->heard && (stalled ? near->rssi >= WIFI_ROAM_MIN_RSSI : wifi_roam_better(ap.rssi, near->rssi, live));
     if (better) {
-        ESP_LOGI(TAG, "a nearer access point: %d dBm, the one in use %d dBm", heard, ap.rssi);
-    } else if (heard < 0) {
-        ESP_LOGI(TAG, "no access point worth moving to: the best other %d dBm, the one in use %d dBm", heard, ap.rssi);
+        ESP_LOGI(TAG, "a%s access point: %d dBm, the one in use %d dBm", stalled ? "nother" : " nearer", near->rssi, ap.rssi);
+    } else if (near->heard) {
+        ESP_LOGI(TAG, "no access point worth moving to: the best other %d dBm, the one in use %d dBm", near->rssi, ap.rssi);
     } else {
         ESP_LOGI(TAG, "no nearer access point; the one in use %d dBm", ap.rssi);
     }
     return better;
 }
 
-bool wifi_mgr_find_nearer_ap(void) {
-    bssid_cache_entry_t to;
-    return nearer_ap(0, false, &to);
+#define HOP_LEAVE_MS   1000
+#define HOP_JOIN_MS    2500   // each of HOP_TRIES
+#define HOP_TRIES      3
+#define HOP_GATEWAY_MS 1500   // for the router to answer there, asked every HOP_ASK_MS
+#define HOP_ASK_MS     200
+#define HOP_POLL_MS    20
+
+// Waits for one of bits, or for word to stop.
+static EventBits_t hop_wait(EventBits_t bits, int ms) {
+    return xEventGroupWaitBits(s_events, bits | BIT_HOP_STOP | BIT_CANCEL, pdFALSE, pdFALSE, pdMS_TO_TICKS(ms));
 }
 
-#if WIFI_MGR_HOP
-#define HOP_LEAVE_MS 1000
-#define HOP_JOIN_MS  2500   // each of HOP_TRIES
-#define HOP_TRIES    3
+static bool hop_stopped(void) {
+    return (xEventGroupGetBits(s_events) & (BIT_HOP_STOP | BIT_CANCEL)) != 0;
+}
 
-// Leaves for `to` with the address kept. s_scan_mutex held. False: it's a drop.
-static bool hop_to(const bssid_cache_entry_t *to) {
-    wifi_config_t wc;
-    unsigned gen = atomic_load(&s_link_gen);
-    int64_t t0 = esp_timer_get_time();
-    bool on = false;
-    xEventGroupClearBits(s_events, BIT_HOP_LEFT | BIT_HOP_ON);
-    atomic_store(&s_hopping, true);
+// Off the access point, or an attempt ended, and the driver has said so: only
+// then is what it says next about the next attempt.
+static bool hop_leave(void) {
+    if (atomic_load(&s_sta_idle)) return true;
+    xEventGroupClearBits(s_events, BIT_HOP_LEFT);
     esp_wifi_disconnect();
     xEventGroupWaitBits(s_events, BIT_HOP_LEFT, pdFALSE, pdFALSE, pdMS_TO_TICKS(HOP_LEAVE_MS));
-    // A disconnect or connect asked for meanwhile (a new generation) ends it.
-    for (int i = 0; i < HOP_TRIES && !on && atomic_load(&s_link_gen) == gen; i++) {
-        xEventGroupClearBits(s_events, BIT_HOP_LEFT);
-        sta_cfg_lock();
-        esp_err_t err = esp_wifi_get_config(WIFI_IF_STA, &wc);
-        if (err == ESP_OK) {
-            memcpy(wc.sta.bssid, to->bssid, sizeof(wc.sta.bssid));
-            wc.sta.bssid_set = true;
-            wc.sta.channel = to->channel;
-            wc.sta.scan_method = WIFI_FAST_SCAN;
-            wc.sta.threshold.rssi = 0;
-            err = esp_wifi_set_config(WIFI_IF_STA, &wc);
-        }
-        sta_cfg_unlock();
-        if (err != ESP_OK) {
-            vTaskDelay(pdMS_TO_TICKS(50));
-            continue;
-        }
+    return atomic_load(&s_sta_idle);
+}
+
+// The driver's connect, only while the connection it moves for is still
+// wanted: a disconnect or connect starting over comes before it (no connect
+// then) or after (and ends it, as it does the reconnect timer's).
+static bool hop_connect(unsigned gen, bool (*still)(void), esp_err_t *err) {
+    xSemaphoreTake(s_reconnect_mutex, portMAX_DELAY);
+    bool go = atomic_load(&s_link_gen) == gen && !hop_stopped() && (!still || still());
+    if (go) {
         atomic_store(&s_sta_idle, false);
-        if (esp_wifi_connect() != ESP_OK) continue;
-        EventBits_t bits = xEventGroupWaitBits(s_events, BIT_HOP_LEFT | BIT_HOP_ON, pdFALSE, pdFALSE,
-                                               pdMS_TO_TICKS(HOP_JOIN_MS));
-        on = (bits & BIT_HOP_ON) != 0;
-        if (!(bits & (BIT_HOP_LEFT | BIT_HOP_ON))) {   // no word: stop that attempt before the next
-            esp_wifi_disconnect();
-            xEventGroupWaitBits(s_events, BIT_HOP_LEFT, pdFALSE, pdFALSE, pdMS_TO_TICKS(HOP_LEAVE_MS));
-        }
+        *err = esp_wifi_connect();
+        if (*err != ESP_OK) atomic_store(&s_sta_idle, true);
     }
+    xSemaphoreGive(s_reconnect_mutex);
+    return go;
+}
+
+static bool hop_pin(const wifi_hop_t *to) {
+    wifi_config_t wc;
+    sta_cfg_lock();
+    esp_err_t err = esp_wifi_get_config(WIFI_IF_STA, &wc);
+    if (err == ESP_OK) {
+        memcpy(wc.sta.bssid, to->bssid, sizeof(wc.sta.bssid));
+        wc.sta.bssid_set = true;
+        wc.sta.channel = to->channel;
+        wc.sta.scan_method = WIFI_FAST_SCAN;
+        wc.sta.threshold.rssi = 0;
+        err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    }
+    sta_cfg_unlock();
     memset(&wc, 0, sizeof(wc));   // holds the password
-    atomic_store(&s_hopping, false);
-    // Asked after s_hopping goes: a drop that came just before was kept quiet.
-    wifi_ap_record_t ap;
-    if (on && atomic_load(&s_link_gen) == gen && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-        cache_connected_ap();
-        ESP_LOGI(TAG, "moved in %d ms, address kept", (int)((esp_timer_get_time() - t0) / 1000));
-        return true;
+    return err == ESP_OK;
+}
+
+static bool hop_same_router(const wifi_gateway_t *gw, bool *other) {
+    for (int ms = 0; ms < HOP_GATEWAY_MS; ms += HOP_POLL_MS) {
+        if (ms % HOP_ASK_MS == 0) wifi_gateway_ask(s_sta_netif, gw, ms == 0);
+        if (hop_wait(BIT_HOP_LEFT, HOP_POLL_MS) & (BIT_HOP_LEFT | BIT_HOP_STOP | BIT_CANCEL)) return false;
+        uint8_t mac[6];
+        if (!wifi_gateway_answer(s_sta_netif, gw, mac)) continue;
+        if (memcmp(mac, gw->mac, sizeof(mac)) == 0) return true;
+        ESP_LOGW(TAG, "another router there: not the network the address is from");
+        *other = true;
+        return false;
     }
-    // What the drop would have done had it not been held back.
-    ESP_LOGW(TAG, "the move failed after %d ms", (int)((esp_timer_get_time() - t0) / 1000));
-    __real_esp_netif_action_disconnected(s_sta_netif, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
-    if (s_has_ip) {
-        s_has_ip = false;
-        note_link_down();
-        s_ip_lost_us = esp_timer_get_time();
-        link_events_record(LINK_EVENT_WIFI_DOWN, "move to a nearer access point failed");
-    }
-    xEventGroupClearBits(s_events, BIT_CONNECTED | BIT_GOT_IP);
-    if (atomic_load(&s_link_gen) != gen || on) esp_wifi_disconnect();
-    atomic_store(&s_sta_idle, true);
-    unpin_bssid(WIFI_REASON_NO_AP_FOUND);   // back to whichever is strongest
-    if (keep_connected()) schedule_reconnect(atomic_load(&s_kept_gen));
+    ESP_LOGW(TAG, "the router didn't answer there");
     return false;
 }
 
-static wifi_move_t hop(const bssid_cache_entry_t *to) {
+// Has the event loop settle it (hop_end_handler()): whether it's kept. The post
+// carries nothing, so it needs no memory, only the loop's turn.
+static bool hop_settle(unsigned gen, bool good) {
+    s_hop_end.gen = gen;
+    s_hop_end.good = good;
+    xEventGroupClearBits(s_events, BIT_HOP_DONE);
+    while (esp_event_post(WIFI_MGR_EVENT, WIFI_MGR_EVENT_HOP_END, NULL, 0, portMAX_DELAY) != ESP_OK) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    xEventGroupWaitBits(s_events, BIT_HOP_DONE, pdFALSE, pdFALSE, portMAX_DELAY);
+    return s_hop_end.kept;
+}
+
+// Leaves for `to` with the address kept. s_scan_mutex held, admitted (hop's).
+static wifi_move_t hop_to(const wifi_hop_t *to, const wifi_gateway_t *gw, bool (*still)(void)) {
+    int64_t t0 = esp_timer_get_time();
+    bool on = false, wanted = true, tried = false, other = false;
+    bool off = hop_leave();
+    // Down already: a drop from before the move, with its own reconnect.
+    for (int i = 0; i < HOP_TRIES && off && !on && wifi_mgr_is_connected(); i++) {
+        wanted = !hop_stopped() && (!still || still());
+        if (!wanted) break;
+        if (!hop_pin(to)) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        xEventGroupClearBits(s_events, BIT_HOP_LEFT | BIT_HOP_ON);
+        esp_err_t err = ESP_OK;
+        wanted = hop_connect(to->gen, still, &err);
+        if (!wanted) break;
+        if (err != ESP_OK) continue;
+        tried = true;
+        EventBits_t bits = hop_wait(BIT_HOP_LEFT | BIT_HOP_ON, HOP_JOIN_MS);
+        on = (bits & BIT_HOP_ON) != 0;
+        if (!on && !(bits & BIT_HOP_LEFT)) off = hop_leave();   // no word: that attempt ends before the next
+    }
+    int joined_ms = (int)((esp_timer_get_time() - t0) / 1000);
+    bool good = on && hop_same_router(gw, &other);
+    wanted = wanted && !hop_stopped() && (!still || still());
+    bool kept = good && wanted && hop_settle(to->gen, true);
+    if (!kept) {
+        for (int i = 0; i < HOP_TRIES && !hop_leave(); i++) ESP_LOGW(TAG, "the driver hasn't left yet");
+        unpin_bssid(WIFI_REASON_NO_AP_FOUND);   // back to whichever is strongest
+        hop_settle(to->gen, false);
+    }
+    int ms = (int)((esp_timer_get_time() - t0) / 1000);
+    if (kept) {
+        ESP_LOGI(TAG, "moved in %d ms (the router answered after %d more), address kept", joined_ms, ms - joined_ms);
+        hop_welcome(to->bssid);
+        wifi_gateway_confirm_address(s_sta_netif);
+        return WIFI_MOVE_DONE;
+    }
+    ESP_LOGW(TAG, "the move %s after %d ms", wanted ? "failed" : "was called off", ms);
+    if (wanted && tried) hop_avoid(to->bssid, other);   // not when it never got as far as asking there
+    return WIFI_MOVE_DROPPED;
+}
+
+// The router of the connection asked about last: wifi_mgr_hop()'s to compare
+// with when it said nothing, as lwIP's table has none then. The keeper's.
+static struct {
+    unsigned gen;   // the s_link_gen it's of, 0 none
+    wifi_gateway_t gw;
+} s_asked;
+
+wifi_move_t wifi_mgr_hop(const wifi_hop_t *to, bool (*still)(void)) {
+    wifi_gateway_t gw;
+    if (!wifi_mgr_is_connected()) return WIFI_MOVE_NONE;
+    if (!wifi_gateway_read(s_sta_netif, &gw)) {
+        if (s_asked.gen != to->gen) return WIFI_MOVE_NONE;
+        gw = s_asked.gw;
+    }
     if (xSemaphoreTake(s_scan_mutex, 0) != pdTRUE) return WIFI_MOVE_NONE;
-    bool go = wifi_mgr_is_connected() && !atomic_load(&s_connect_pending) && keep_connected();
-    bool moved = go && hop_to(to);
+    // Admitted in one step with what a disconnect or connect starts over
+    // with: from here either finds the move under way and ends it.
+    xSemaphoreTake(s_reconnect_mutex, portMAX_DELAY);
+    bool go = atomic_load(&s_link_gen) == to->gen && keep_connected() && wifi_mgr_is_connected()
+              && !atomic_load(&s_connect_pending) && (!still || still());
+    if (go) {
+        xEventGroupClearBits(s_events, BIT_HOP_LEFT | BIT_HOP_ON | BIT_HOP_STOP | BIT_CANCEL);
+        memcpy(s_hop_bssid, to->bssid, sizeof(s_hop_bssid));
+        atomic_store(&s_hopping, true);
+    }
+    xSemaphoreGive(s_reconnect_mutex);
+    wifi_move_t moved = go ? hop_to(to, &gw, still) : WIFI_MOVE_NONE;
     xSemaphoreGive(s_scan_mutex);
-    return !go ? WIFI_MOVE_NONE : moved ? WIFI_MOVE_DONE : WIFI_MOVE_DROPPED;
+    return moved;
 }
 
-wifi_move_t wifi_mgr_move_keeping_link(void) {
-    wifi_ap_record_t ap;
-    if (!wifi_mgr_is_connected() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return WIFI_MOVE_NONE;
-    uint32_t known = atomic_load(&s_kept_channels);
-    // Never every channel: that takes the radio from the call for 2 s, on a link that is weak already. With no other
-    // channel heard yet, the three most networks use; the looks outside calls scan them all.
-    if (!(known & ~(1u << ap.primary))) known |= 1u << 1 | 1u << 6 | 1u << 11;
-    bssid_cache_entry_t to;
-    return nearer_ap(known, true, &to) ? hop(&to) : WIFI_MOVE_NONE;
+// Whether the router says nothing over the access point in use. False also
+// when that can't be told.
+static bool router_silent(unsigned gen) {
+    wifi_gateway_t gw;
+    if (!wifi_mgr_is_connected()) return false;
+    if (wifi_gateway_read(s_sta_netif, &gw)) {
+        s_asked.gen = gen;
+        s_asked.gw = gw;
+    } else if (s_asked.gen == gen) {
+        gw = s_asked.gw;   // it said nothing the last time either
+    } else {
+        return false;
+    }
+    for (int ms = 0; ms < HOP_GATEWAY_MS; ms += HOP_POLL_MS) {
+        if (ms % HOP_ASK_MS == 0) wifi_gateway_ask(s_sta_netif, &gw, ms == 0);
+        vTaskDelay(pdMS_TO_TICKS(HOP_POLL_MS));
+        if (!wifi_mgr_is_connected() || atomic_load(&s_link_gen) != gen) return false;
+        uint8_t mac[6];
+        if (wifi_gateway_answer(s_sta_netif, &gw, mac)) {
+            ESP_LOGI(TAG, "the call stalled, but the router answers (%d ms): the stall is beyond it", ms + HOP_POLL_MS);
+            return false;
+        }
+    }
+    ESP_LOGW(TAG, "the call stalled and the router doesn't answer: this access point leads nowhere");
+    return true;
 }
 
-wifi_move_t wifi_mgr_hop_in_place(void) {
+static bool look(wifi_hop_t *to, bool live, bool stalled) {
+    to->gen = atomic_load(&s_link_gen);   // before the look: what it's good for
+    if (stalled && !router_silent(to->gen)) return false;
+    uint8_t channels[WIFI_ROAM_LOOK_CHANNELS];
+    int n = 0;
+    if (live) {   // never every channel: that takes the radio from the call for 2 s, on a link that is weak already
+        static char last[SSID_MAX + 1];
+        static unsigned looks;
+        char ssid[SSID_MAX + 1];
+        if (!wifi_mgr_connected_ssid(ssid, sizeof(ssid))) return false;
+        if (strcmp(ssid, last) != 0) {
+            strlcpy(last, ssid, sizeof(last));
+            looks = 0;
+        }
+        n = wifi_roam_channels(known_channels(ssid), &looks, channels);
+    }
+    near_ap_t near;
+    if (!nearer_ap(channels, n, live, stalled, &near)) return false;
+    memcpy(to->bssid, near.bssid, sizeof(to->bssid));
+    to->channel = near.channel;
+    return true;
+}
+
+bool wifi_mgr_look(wifi_hop_t *to) { return look(to, false, false); }
+bool wifi_mgr_look_in_call(wifi_hop_t *to) { return look(to, true, false); }
+bool wifi_mgr_look_past_stall(wifi_hop_t *to) { return look(to, true, true); }
+
+bool wifi_mgr_hop_here(wifi_hop_t *to) {
     wifi_ap_record_t ap;
-    if (!wifi_mgr_is_connected() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return WIFI_MOVE_NONE;
-    bssid_cache_entry_t to = { .channel = ap.primary };
-    memcpy(to.bssid, ap.bssid, sizeof(to.bssid));
-    return hop(&to);
+    to->gen = atomic_load(&s_link_gen);
+    if (!wifi_mgr_is_connected() || esp_wifi_sta_get_ap_info(&ap) != ESP_OK) return false;
+    memcpy(to->bssid, ap.bssid, sizeof(to->bssid));
+    to->channel = ap.primary;
+    return true;
 }
 #else
-wifi_move_t wifi_mgr_move_keeping_link(void) { return WIFI_MOVE_NONE; }
-wifi_move_t wifi_mgr_hop_in_place(void) { return WIFI_MOVE_NONE; }
+wifi_move_t wifi_mgr_hop(const wifi_hop_t *to, bool (*still)(void)) { (void)to; (void)still; return WIFI_MOVE_NONE; }
+bool wifi_mgr_look(wifi_hop_t *to) { (void)to; return false; }
+bool wifi_mgr_look_in_call(wifi_hop_t *to) { (void)to; return false; }
+bool wifi_mgr_look_past_stall(wifi_hop_t *to) { (void)to; return false; }
+bool wifi_mgr_hop_here(wifi_hop_t *to) { (void)to; return false; }
 #endif
 
 bool wifi_mgr_connected_ssid(char *ssid, size_t cap) {
@@ -1422,6 +1750,13 @@ int wifi_mgr_scan(wifi_scan_entry_t *out, int max_entries, uint8_t channel,
 
 int wifi_mgr_scan_keeping(wifi_scan_entry_t *out, int max_entries, uint8_t channel,
                           const char *target_ssid, const char *const *keep, int n_keep) {
+    return scan_watching(out, max_entries, channel, target_ssid, keep, n_keep, NULL);
+}
+
+// watch: what a scan that ran to its end heard of another access point of one
+// network, if it isn't NULL; one that returns -1 says nothing.
+static int scan_watching(wifi_scan_entry_t *out, int max_entries, uint8_t channel,
+                         const char *target_ssid, const char *const *keep, int n_keep, near_ap_t *watch) {
     if (!s_inited || !out || max_entries <= 0) return 0;
     // A name longer than 802.11 allows names no network, and goes to no driver.
     if (target_ssid && strnlen(target_ssid, SSID_MAX + 1) > SSID_MAX) return 0;
@@ -1555,7 +1890,15 @@ int wifi_mgr_scan_keeping(wifi_scan_entry_t *out, int max_entries, uint8_t chann
         const char *ssid = (const char *)rec.ssid;
         if (ssid[0] == '\0') continue;   // hidden: no name to go by
         int kept = kept_index(ssid, keep, n_keep);
-        if (kept >= 0 && rec.primary >= 1 && rec.primary <= 13) atomic_fetch_or(&s_kept_channels, 1u << rec.primary);
+        if (watch && strcmp(ssid, watch->ssid) == 0 && ap_fits_join((uint8_t)rec.authmode, watch->auth)
+            && memcmp(rec.bssid, watch->in_use, sizeof(rec.bssid)) != 0
+            && !hop_avoided(rec.bssid) && (!watch->heard || rec.rssi > watch->rssi)) {
+            watch->heard = true;
+            memcpy(watch->bssid, rec.bssid, sizeof(watch->bssid));
+            watch->rssi = rec.rssi;
+            watch->channel = rec.primary;
+            watch->authmode = (uint8_t)rec.authmode;
+        }
         scan_heard_add(heard, &n_heard, ssid, heard_bit((uint8_t)rec.authmode));
         int at = held < cap ? held++ : -1;
         if (at < 0) {
@@ -1598,6 +1941,9 @@ int wifi_mgr_scan_keeping(wifi_scan_entry_t *out, int max_entries, uint8_t chann
         free(heard);
         xSemaphoreGive(s_scan_mutex);
         return -1;
+    }
+    for (int i = 0; i < held; i++) {
+        if (recs[i].kept >= 0) note_channel(recs[i].ssid, recs[i].channel);
     }
     qsort(recs, (size_t)held, sizeof(*recs), rec_by_strength);
 

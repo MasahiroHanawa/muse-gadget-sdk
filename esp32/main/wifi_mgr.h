@@ -21,6 +21,7 @@
 #include <stdint.h>
 
 #include "esp_netif.h"
+#include "wifi_roam.h"
 #include "wifi_known_auth.h"
 
 typedef struct {
@@ -83,19 +84,25 @@ int wifi_mgr_rssi(void);
 // Logs the signal when it moved 5 dB or the access point changed: what a gadget
 // carried around was on, for the log it keeps (diagnostic_log.h). One caller.
 void wifi_mgr_log_signal(void);
-// Scans (seconds; the connection stays up) for an access point of the network
-// in use worth moving to (wifi_roam.h). True: it's the cached one now, so
-// app_wifi_join_saved() goes straight to it.
-bool wifi_mgr_find_nearer_ap(void);
-// The same during a call: looks (briefly: only on the channels the network was
-// heard on, or 1, 6 and 11 while that's one) and moves at once, keeping the address
-// and every connection over it: a gap of a fraction of a second, no new join.
-// WIFI_MOVE_DROPPED: the move failed, the link is down and reconnecting as
-// after any drop. One caller, blocks for seconds.
-typedef enum { WIFI_MOVE_NONE, WIFI_MOVE_DONE, WIFI_MOVE_DROPPED } wifi_move_t;
-wifi_move_t wifi_mgr_move_keeping_link(void);
-// The bench's: leaves and rejoins the access point in use the same way.
-wifi_move_t wifi_mgr_hop_in_place(void);
+// A nearer access point of the network in use (wifi_roam.h), heard just now,
+// for wifi_mgr_hop(): good only for the connection it looked from. The first
+// looks on every channel (2 s or so), the second, for during a call, on a few
+// (wifi_roam_channels()). Blocks; under the operation gate (app_wifi_roam()).
+bool wifi_mgr_look(wifi_hop_t *to);
+bool wifi_mgr_look_in_call(wifi_hop_t *to);
+// During a call whose audio has stalled: asks the router, and only if it says
+// nothing (1.5 s) looks as wifi_mgr_look_in_call() does, for any other access
+// point strong enough, stronger than this one or not.
+bool wifi_mgr_look_past_stall(wifi_hop_t *to);
+// The access point in use, for a bench's hop back to it.
+bool wifi_mgr_hop_here(wifi_hop_t *to);
+// Moves there, keeping the address and every connection over it (a gap of a
+// fraction of a second, no new join), if the same router answers there; the
+// DHCP server is then asked to confirm the address. still: asked again before
+// it leaves, before each attempt and at the end; false ends it, as a
+// disconnect, a connect or wifi_mgr_cancel_join() does. One caller, blocks for
+// seconds; under the operation gate.
+wifi_move_t wifi_mgr_hop(const wifi_hop_t *to, bool (*still)(void));
 
 void wifi_mgr_disconnect(void);
 

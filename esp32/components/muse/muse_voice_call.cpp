@@ -225,7 +225,7 @@ static std::atomic<uint32_t> s_idle_at{1};
 static uint32_t s_in_read;           /* bytes taken from s_in */
 static uint32_t s_in_from;           /* the call's audio starts at this byte */
 static uint32_t s_taken_gen;         /* the newest start the session took */
-static bool (*s_settle)(bool begin); /* muse_voice_call_set_settle */
+static bool (*s_settle)(muse_call_settle_t op); /* muse_voice_call_set_settle */
 static uint32_t s_settle_gen;        /* the start it was asked for */
 static int64_t s_settle_until;       /* 0: settled */
 static bool s_ptt;                   /* the newest call (started or waiting) is push-to-talk */
@@ -280,6 +280,7 @@ static struct {
     int left_ms;                             /* to play once that packet was in */
     bool audible;
 } s_gaps;
+static std::atomic<uint32_t> s_fed_ms{0};   /* when that last packet came, for other tasks; 0: no such call */
 
 static int64_t now_us(void)
 {
@@ -860,6 +861,7 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
                  s_call.call_id, muse_vc_end_caption(s_call.reason), (now - s_call.start_us) / 1e6,
                  (unsigned)s_frames_out, (unsigned)s_dropped_audio, (unsigned)s_bad_audio, (unsigned)s_bad_lines,
                  (unsigned)s_lines.skipped);
+        s_fed_ms.store(0);
         if (s_gaps.last_us) {
             ESP_LOGI(TAG, "call audio: %u gaps (%u in Muse's speech), %d ms in all, longest %d ms; the last packet "
                           "%d ms before the end", (unsigned)s_gaps.count, (unsigned)s_gaps.speech,
@@ -1182,6 +1184,12 @@ static bool taking_audio(void)
            (s_call.state == MUSE_VC_ENDING && s_call.reason == MUSE_VC_END_STOP && !s_call.half_closed);
 }
 
+extern "C" uint32_t muse_voice_call_quiet_ms(void)
+{
+    uint32_t fed = s_fed_ms.load();
+    return fed ? (uint32_t)(now_us() / 1000) - fed : 0;
+}
+
 /* An audio packet came: logs the wait before it when it was long, with what was there to play over it. */
 static void note_gap(bool audible, int64_t now)
 {
@@ -1198,6 +1206,8 @@ static void note_gap(bool audible, int64_t now)
                  speech ? "in Muse's speech" : "in silence");
     }
     s_gaps.last_us = now;
+    uint32_t ms = (uint32_t)(now / 1000);
+    s_fed_ms.store(ms ? ms : 1);
     s_gaps.audible = audible;
 }
 
@@ -1662,6 +1672,7 @@ static bool begin_call(uint32_t gen)
     s_end_was_sent = s_end_final = false;
     s_bad_lines = s_bad_audio = s_dropped_audio = s_frames_out = 0;
     s_gaps = {};
+    s_fed_ms.store(0);
     if (s_quit.load() || s_end_gen.load() == gen) {
         /* Quit, or hung up, while the platform kept the record: never place the call, and keep nothing of it. */
         saved_clear(id);
@@ -1769,10 +1780,19 @@ static void take_commands(int64_t now)
     }
 }
 
+/* Nothing waits for the link any more, though the look may still be on. */
+static void settle_end(void)
+{
+    if (s_settle_until) {
+        s_settle_until = 0;
+        s_settle(MUSE_CALL_SETTLE_END);
+    }
+}
+
 /* The pending start still waits for the link to settle. */
 static bool settling(int64_t now)
 {
-    if (!s_settle) {
+    if (!s_settle || s_ptt) {
         return false;
     }
     bool begin = s_settle_gen != s_pending_gen;
@@ -1780,7 +1800,9 @@ static bool settling(int64_t now)
         s_settle_gen = s_pending_gen;
         s_settle_until = now + MUSE_VOICE_CALL_SETTLE_US;
     }
-    if (s_settle_until && (now >= s_settle_until || !s_settle(begin))) {
+    if (now >= s_settle_until) {
+        settle_end();
+    } else if (s_settle_until && !s_settle(begin ? MUSE_CALL_SETTLE_BEGIN : MUSE_CALL_SETTLE_WAIT)) {
         s_settle_until = 0;
     }
     return s_settle_until != 0;
@@ -1813,6 +1835,9 @@ static bool poll_once(void)
         return false;
     }
     cleanup_poll(now);
+    if (s_settle_gen != s_pending_gen || s_ptt) {
+        settle_end();   /* the start it was for was hung up, or replaced */
+    }
     if (s_pending_gen && s_call.state == MUSE_VC_IDLE) {
         if (settling(now)) {
             publish();
@@ -1987,7 +2012,7 @@ void muse_voice_call_stream_end(int64_t id, bool ok, int status)
 
 bool muse_voice_call_hangup_waits(void)
 {
-    return s_inited && s_call.state != MUSE_VC_IDLE && s_end_gen.load() == s_call_gen;
+    return s_inited && s_call.state != MUSE_VC_IDLE && s_call.state != MUSE_VC_ENDING && s_end_gen.load() == s_call_gen;
 }
 
 void muse_voice_call_disconnected(void)
@@ -2074,7 +2099,7 @@ extern "C" bool muse_voice_call_quit(int wait_ms)
     }
 }
 
-extern "C" void muse_voice_call_set_settle(bool (*wait)(bool begin))
+extern "C" void muse_voice_call_set_settle(bool (*wait)(muse_call_settle_t op))
 {
     s_settle = wait;
 }
