@@ -73,6 +73,7 @@
 
 #include "muse_ble.h"
 #include "muse_board.h"
+#include "muse_chat.h"
 #include "muse_input.h"
 #include "muse_ui.h"
 #include "muse_local_press.h"
@@ -733,7 +734,12 @@ static void roam_poll(wifi_roam_t *roam) {
     if (asked && rssi < 0 && rssi >= WIFI_ROAM_WEAK_RSSI) return;
     if (live) {   // a rejoin would cut the call: a move that keeps the address, or none
         wifi_move_t r = wifi_mgr_move_keeping_link();
-        if (r == WIFI_MOVE_DONE) ESP_LOGI(TAG, "moved during a call: %d dBm now", wifi_mgr_rssi());
+        if (r == WIFI_MOVE_DONE) {
+            ESP_LOGI(TAG, "moved during a call: %d dBm now", wifi_mgr_rssi());
+#if CONFIG_MUSE_VOICE_SESSION
+            muse_chat_link_moved();
+#endif
+        }
         wifi_roam_reset(roam);
         roam->next_us = esp_timer_get_time() + WIFI_ROAM_WAIT_LIVE_US;
         return;

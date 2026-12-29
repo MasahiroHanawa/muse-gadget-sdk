@@ -38,6 +38,8 @@ ENV = {**os.environ,
 
 DRIVER = r'''
 #include <algorithm>
+#include <atomic>
+#define CONFIG_MUSE_REALTIME_VOICE 1
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -90,7 +92,18 @@ static struct { char vm_id[8]; } s_vm;
 static int64_t clock_us;
 static int64_t now_us() { return clock_us; }
 #define pdMS_TO_TICKS(ms) (ms)
-static void vTaskDelay(int ms) { clock_us += ms * 1000LL; }
+/* A frame that stalls in ordinary traffic: Wi-Fi moves at move_at (every move_every after), the hang-up comes at hangup_at. */
+extern "C" void muse_chat_link_moved(void);
+static int64_t move_at, move_every, hangup_at;
+static bool muse_voice_call_hangup_waits() { return hangup_at && clock_us >= hangup_at; }
+static void vTaskDelay(int ms)
+{
+    clock_us += ms * 1000LL;
+    if (move_at && clock_us >= move_at) {
+        muse_chat_link_moved();
+        move_at = move_every ? move_at + move_every : 0;
+    }
+}
 
 /* The peer on the current connection, after the ping reaches it: ANSWERS with a pong pong_us later, is SILENT
  * (the flow is gone), STALLS (a frame's first byte pong_us later, then nothing), PINGS_BACK (a ping of its own
@@ -124,8 +137,13 @@ static ssize_t esp_tls_conn_write(esp_tls_t *, const void *buf, size_t len)
     }
     return (ssize_t)len;
 }
+static int64_t rest_at;   /* when the rest of a stalled pong comes (0: never) */
 static ssize_t esp_tls_conn_read(esp_tls_t *, void *buf, size_t len)
 {
+    if (rest_at && clock_us >= rest_at) {
+        inbound += '\0';
+        rest_at = 0;
+    }
     if (in_at >= inbound.size() || clock_us < avail_at) return ESP_TLS_ERR_SSL_WANT_READ;
     size_t n = std::min(len, inbound.size() - in_at);
     memcpy(buf, inbound.data() + in_at, n);
@@ -155,10 +173,24 @@ static bool connect_once(char *, size_t, int *status)
 MAIN = r'''
 /* argv: seconds silent before the turn, the old flow's peer (ANSWERS ... PONG_THEN_CLOSES), its delay in ms,
  * whether reads wait for local room (a call's replies backed up), whether its socket takes no writes. */
-int main(int, char **argv)
+int main(int argc, char **argv)
 {
     clock_us = 1000000;
     ensure_connected();
+    if (argc == 5) {   /* stall: ms from its start to the first move, between moves, to the hang-up, to the rest of the frame */
+        int64_t t0 = clock_us;
+        auto at = [&](int i) { return atoi(argv[i]) ? t0 + atoi(argv[i]) * 1000LL : 0; };
+        move_at = at(1);
+        move_every = atoi(argv[2]) * 1000LL;
+        hangup_at = at(3);
+        inbound = std::string("\x8a", 1);
+        in_at = 0;
+        avail_at = 0;
+        rest_at = at(4);
+        bool ok = poll_socket();
+        printf("%d %lld\n", ok, (long long)((clock_us - t0) / 1000));
+        return 0;
+    }
     clock_us += (int64_t)atoi(argv[1]) * 1000000;
     peer = atoi(argv[2]);
     pong_us = (int64_t)atoi(argv[3]) * 1000;
@@ -177,10 +209,10 @@ class ChatLiveness(unittest.TestCase):
     def setUpClass(cls):
         source = (ROOT / 'components/muse/muse_chat_session.cpp').read_text()
         constants = ''.join(line + '\n' for line in source.splitlines()
-                            if line.startswith(('#define PROBE_', '#define IO_TIMEOUT_US', '#define SCRATCH ')))
+                            if line.startswith(('#define PROBE_', '#define IO_', '#define SCRATCH ')))
         auth = (ROOT / 'components/noise_device_key_auth/include/noise_device_key_auth.h').read_text()
         constants += re.search(r'^#define NOISE_DEVICE_KEY_WS_RECV_CLOSED .*$', auth, re.M).group(0) + '\n'
-        io = source[source.index('static bool write_all('):source.index('static bool ws_send_binary(')]
+        io = source[source.index('/* Moves to another access point'):source.index('static bool ws_send_binary(')]
         ping = source[source.index('static bool ws_send_ping('):]
         ping = ping[:ping.index('\n}\n') + 3]
         recv = source[source.index('static ssize_t ws_recv('):source.index('/* Query escaping')]
@@ -268,6 +300,26 @@ class ChatLiveness(unittest.TestCase):
         # A call's replies backed up on the device: the silence is ours, so the call isn't dropped.
         got = self.turn(250, self.SILENT, held=True)
         self.assertEqual((got['ok'], got['connects'], got['drops']), (True, 1, 0))
+
+    def stall(self, move_ms=0, every_ms=0, hangup_ms=0, rest_ms=0):
+        ran = run_child([str(self.binary), str(move_ms), str(every_ms), str(hangup_ms), str(rest_ms)],
+                        capture_output=True, text=True, env=ENV)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        ok, waited_ms = map(int, ran.stdout.split())
+        return bool(ok), waited_ms
+
+    def test_a_stalled_frame_gets_its_time_again_after_a_move(self):
+        self.assertEqual(self.stall(), (False, 15000))
+        # Wi-Fi moved 5 s into the stall and the peer's retransmission came at 18 s: the call lives.
+        self.assertEqual(self.stall(move_ms=5000, rest_ms=18000), (True, 18000))
+        self.assertEqual(self.stall(move_ms=5000), (False, 20000))
+        # However often it moves, 30 s in all.
+        self.assertEqual(self.stall(move_ms=5000, every_ms=5000), (False, 30000))
+
+    def test_a_hang_up_ends_a_stall_in_2_s(self):
+        self.assertEqual(self.stall(move_ms=5000, hangup_ms=11000), (False, 13000))
+        # A frame that finishes meanwhile keeps the connection, and the hang-up goes the usual way.
+        self.assertEqual(self.stall(hangup_ms=1000, rest_ms=2000), (True, 2000))
 
     def test_a_connection_heard_from_just_now_is_used_without_a_ping(self):
         got = self.turn(2, self.SILENT)

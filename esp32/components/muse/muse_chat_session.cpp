@@ -123,6 +123,8 @@ static const char *TAG = "muse_chat_session";
 #define NOISE_PATH "/v1/noise"
 #define NOISE_PORT 443
 #define IO_TIMEOUT_US (15 * 1000000LL)
+#define IO_MOVED_MAX_US (30 * 1000000LL)   /* the same, at most, when Wi-Fi moved to another access point meanwhile */
+#define IO_HANGUP_US (2 * 1000000LL)       /* a transfer that keeps a call's hang-up waiting this long is given up */
 
 #define MIC_RATE 16000
 #define DICT_RATE 24000
@@ -628,16 +630,72 @@ static constexpr bool kNoNet = true;
 static constexpr bool kNoNet = false;
 #endif
 
-/* Writes all of len by `by` (now_us() time; 0: IO_TIMEOUT_US from now, ordinary session traffic). */
+/* Moves to another access point that kept the connections (muse_chat_link_moved()). */
+static std::atomic<uint32_t> s_link_moves{0};
+
+extern "C" void muse_chat_link_moved(void)
+{
+    s_link_moves.fetch_add(1);
+}
+
+/*
+ * How long a transfer under way may wait. Given a `by`, until then. Ordinary session traffic: IO_TIMEOUT_US, but
+ * - a stall that began on a weak link gets IO_TIMEOUT_US again once Wi-Fi has moved to a nearer access point (the
+ *   peer's next retransmission can be many seconds off by then), IO_MOVED_MAX_US in all;
+ * - a hang-up can't be taken while the session waits here, so past IO_HANGUP_US it ends the wait: the connection
+ *   goes, and the end-call follows on the next one.
+ */
+struct io_wait_t {
+    int64_t start, deadline, hangup_us;
+    uint32_t moves;
+    bool fixed;
+};
+
+static io_wait_t io_wait_begin(int64_t by)
+{
+    int64_t now = now_us();
+    return { now, by ? by : now + IO_TIMEOUT_US, 0, s_link_moves.load(), by != 0 };
+}
+
+static bool io_wait_over(io_wait_t *w)
+{
+    int64_t now = now_us();
+    if (w->fixed) {
+        return now >= w->deadline;
+    }
+    uint32_t moves = s_link_moves.load();
+    if (moves != w->moves) {
+        w->moves = moves;
+        int64_t last = w->start + IO_MOVED_MAX_US;
+        w->deadline = now + IO_TIMEOUT_US < last ? now + IO_TIMEOUT_US : last;
+    }
+#if CONFIG_MUSE_REALTIME_VOICE
+    if (!muse_voice_call_hangup_waits()) {
+        w->hangup_us = 0;
+    } else if (!w->hangup_us) {
+        w->hangup_us = now;
+    } else if (now - w->hangup_us >= IO_HANGUP_US) {
+        ESP_LOGW(TAG, "stalled for %d ms, hung up", (int)((now - w->start) / 1000));
+        return true;
+    }
+#endif
+    if (now < w->deadline) {
+        return false;
+    }
+    ESP_LOGW(TAG, "stalled for %d ms", (int)((now - w->start) / 1000));
+    return true;
+}
+
+/* Writes all of len by `by` (now_us() time; 0: ordinary session traffic, io_wait_t). */
 static bool write_all(esp_tls_t *tls, const void *buf, size_t len, int64_t by = 0)
 {
     if (kNoNet) {
         return false;
     }
     const uint8_t *p = static_cast<const uint8_t *>(buf);
-    int64_t deadline = by ? by : now_us() + IO_TIMEOUT_US;
+    io_wait_t wait = io_wait_begin(by);
     while (len) {
-        if (now_us() >= deadline) {
+        if (io_wait_over(&wait)) {
             return false;
         }
         ssize_t n = esp_tls_conn_write(tls, p, len);
@@ -654,15 +712,15 @@ static bool write_all(esp_tls_t *tls, const void *buf, size_t len, int64_t by = 
     return true;
 }
 
-/* Reads exactly len bytes by `by` (as write_all: 0 waits up to the I/O timeout). */
+/* Reads exactly len bytes by `by` (as write_all: 0 is ordinary session traffic). */
 static bool read_all(esp_tls_t *tls, uint8_t *buf, size_t len, int64_t by = 0)
 {
     if (kNoNet) {
         return false;
     }
-    int64_t deadline = by ? by : now_us() + IO_TIMEOUT_US;
+    io_wait_t wait = io_wait_begin(by);
     while (len) {
-        if (now_us() >= deadline) {
+        if (io_wait_over(&wait)) {
             return false;
         }
         ssize_t n = esp_tls_conn_read(tls, buf, len);

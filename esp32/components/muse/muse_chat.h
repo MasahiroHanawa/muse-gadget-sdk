@@ -77,6 +77,9 @@ void muse_chat_config_changed(void);
 const char *muse_chat_state_name(muse_chat_state_t state);
 /* Screen off, voice idle: check the connection less often. */
 void muse_chat_set_resting(bool resting);
+/* Any task: Wi-Fi moved to another access point with its address and connections kept, so what stalled on the weak
+ * link gets time to recover. */
+void muse_chat_link_moved(void);
 
 /* ---- Push-to-talk turns (voice task only) ---- */
 

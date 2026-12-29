@@ -71,6 +71,9 @@ void muse_voice_call_stream_end(int64_t id, bool ok, int status);
 /* The connection is gone (from disconnect()). */
 void muse_voice_call_disconnected(void);
 
+/* The open call was hung up on the gadget and isn't over yet. */
+bool muse_voice_call_hangup_waits(void);
+
 /* ---- The platform's, optional ---- */
 
 /* Keeps one muse_vc_saved_record() across a restart (rec NULL: forget it);

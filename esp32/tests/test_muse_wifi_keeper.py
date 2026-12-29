@@ -180,6 +180,8 @@ __attribute__((unused)) static wifi_move_t wifi_mgr_move_keeping_link(void) { ho
 __attribute__((unused)) static wifi_move_t wifi_mgr_hop_in_place(void) { return WIFI_MOVE_DONE; }
 static bool nearer_ap, voice_busy;
 static bool muse_voice_wifi_busy(void) { return voice_busy; }
+static int link_moves;
+__attribute__((unused)) static void muse_chat_link_moved(void) { link_moves++; }
 static void wifi_mgr_log_signal(void) {}
 static int wifi_mgr_rssi(void) { return connected ? rssi_now : 0; }
 static bool wifi_mgr_find_nearer_ap(void) { roam_scans++; if (busy_after_scan) voice_busy = true; return nearer_ap; }

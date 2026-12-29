@@ -1017,6 +1017,27 @@ static void send_fails(void)
     assert(!muse_voice_call_busy());
 }
 
+/* Hung up while the session is stuck on a stalled transfer: it takes no command, gives the connection up
+ * (io_wait_over()), and the call ends as hung up, its end-call kept for the next connection. */
+static void hang_up_while_stuck(void)
+{
+    live_call();
+    assert(!muse_voice_call_hangup_waits());
+    muse_voice_call_end();
+    assert(muse_voice_call_hangup_waits());
+    int before = count("end_call");
+    lose_connection();
+    char text[96];
+    expect_event(MUSE_VOICE_CALL_EV_ENDED, text);
+    assert(local_hangup && !strcmp(text, "CALL ENDED"));
+    assert(!muse_voice_call_hangup_waits() && count("end_call") == before);
+    s_connected = true;
+    s_now += 1000000;
+    poll();
+    assert(count("end_call") == before + 1);
+    print_ops("hang_up_while_stuck");
+}
+
 static void no_answer(void)
 {
     muse_voice_call_start();
@@ -4668,7 +4689,7 @@ int main(int argc, char **argv)
                                     ptt_stop_paced_eof_ack, ptt_stop_paced_output_only, ptt_stop_no_progress_deadline,
                                     ptt_stop_paced_interrupts, hands_free_working,
                                     hands_free_interrupted_settle, hands_free_early_media_and_keep_cap, long_call_captions, hands_free_playout, caption_waits_for_speaker,
-                                    caption_not_utf8, hang_up_while_connecting, settle_gate, saved_lifecycle, quit_open_call,
+                                    caption_not_utf8, hang_up_while_connecting, hang_up_while_stuck, settle_gate, saved_lifecycle, quit_open_call,
                                     quit_unanswered, quit_idle, saved_crash, saved_restart, saved_restart_bounded,
                                     saved_nothing, device_barge_in,
                                     device_barge_in_resync, device_barge_in_late_done, quit_pending_start,

@@ -1906,12 +1906,20 @@ void muse_voice_call_stream_end(int64_t id, bool ok, int status)
     }
 }
 
+bool muse_voice_call_hangup_waits(void)
+{
+    return s_inited && s_call.state != MUSE_VC_IDLE && s_end_gen.load() == s_call_gen;
+}
+
 void muse_voice_call_disconnected(void)
 {
     if (!s_inited) {
         return;
     }
     int64_t now = now_us();
+    if (muse_voice_call_hangup_waits()) {
+        take(muse_vc_call_hang_up(&s_call, MUSE_VC_END_LOCAL, now));   /* hung up while the session was stuck: that's why it ends */
+    }
     /* A call in progress, or ending without a confirmed end-call, may live on at Muse. */
     if (s_call.state != MUSE_VC_IDLE) {
         cleanup_keep(now);

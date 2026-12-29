@@ -3041,13 +3041,14 @@ class ChatSessionWebSocket(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         out = Path(cls.tmp.name)
         source = (ROOT / 'components/muse/muse_chat_session.cpp').read_text()
-        io = source[source.index('static bool write_all('):source.index('static bool ws_send_binary(')]
+        io = source[source.index('/* Moves to another access point'):source.index('static bool ws_send_binary(')]
         recv = source[source.index('static ssize_t ws_recv('):source.index('/* Query escaping')]
         # Close frames report through the shared device-key WebSocket result.
         auth = (ROOT / 'components/noise_device_key_auth/include/noise_device_key_auth.h').read_text()
         closed = re.search(r'^#define NOISE_DEVICE_KEY_WS_RECV_CLOSED .*$', auth, re.M).group(0)
         close_state = re.search(r'^static uint16_t s_close_code;.*$', source, re.M).group(0)
         code = r'''
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
@@ -3058,6 +3059,7 @@ typedef struct esp_tls esp_tls_t;
 #define ESP_TLS_ERR_SSL_WANT_READ (-0x6900)
 #define ESP_TLS_ERR_SSL_WANT_WRITE (-0x6880)
 #define IO_TIMEOUT_US (15 * 1000000LL)
+#define IO_MOVED_MAX_US (30 * 1000000LL)
 static constexpr bool kNoNet = false;
 static const char *TAG = "test", *last_error;
 #define ESP_LOGW(tag, ...) ((void)(tag))
