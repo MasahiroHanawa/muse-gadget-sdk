@@ -269,6 +269,15 @@ static unsigned s_duplicate_audio, s_retired_audio;
 static uint32_t s_pcm_written;
 static std::atomic<uint32_t> s_spoken_frames{0};
 static uint32_t s_bad_lines, s_bad_audio, s_dropped_audio, s_frames_out;
+/* A hands-free call's audio comes without a break, 40 ms a packet, silence too: a longer wait is a stalled link's
+ * (or Muse's). */
+#define GAP_LOG_US (250 * 1000LL)
+static struct {
+    int64_t last_us, total_us, longest_us;   /* the last packet; the waits of GAP_LOG_US or more */
+    uint32_t count, speech;                  /* those waits, and the ones next to Muse's speech */
+    int left_ms;                             /* to play once that packet was in */
+    bool audible;
+} s_gaps;
 
 static int64_t now_us(void)
 {
@@ -830,6 +839,12 @@ static bool run(uint32_t acts, bool allow_stop_drain = true)
                  s_call.call_id, muse_vc_end_caption(s_call.reason), (now - s_call.start_us) / 1e6,
                  (unsigned)s_frames_out, (unsigned)s_dropped_audio, (unsigned)s_bad_audio, (unsigned)s_bad_lines,
                  (unsigned)s_lines.skipped);
+        if (s_gaps.last_us) {
+            ESP_LOGI(TAG, "call audio: %u gaps (%u in Muse's speech), %d ms in all, longest %d ms; the last packet "
+                          "%d ms before the end", (unsigned)s_gaps.count, (unsigned)s_gaps.speech,
+                     (int)(s_gaps.total_us / 1000), (int)(s_gaps.longest_us / 1000),
+                     (int)((now - s_gaps.last_us) / 1000));
+        }
         s_media_id = s_end_id = 0;
         if (!s_cleanup.active || strcmp(s_cleanup.call_id, s_call.call_id) != 0) {
             saved_clear(s_call.call_id);   /* ended, or never needed ending */
@@ -1136,6 +1151,25 @@ static bool taking_audio(void)
            (s_call.state == MUSE_VC_ENDING && s_call.reason == MUSE_VC_END_STOP && !s_call.half_closed);
 }
 
+/* An audio packet came: logs the wait before it when it was long, with what was there to play over it. */
+static void note_gap(bool audible, int64_t now)
+{
+    int64_t gap = s_gaps.last_us ? now - s_gaps.last_us : 0;
+    if (gap >= GAP_LOG_US) {
+        bool speech = audible || s_gaps.audible;
+        s_gaps.count++;
+        s_gaps.speech += speech;
+        s_gaps.total_us += gap;
+        if (gap > s_gaps.longest_us) {
+            s_gaps.longest_us = gap;
+        }
+        ESP_LOGI(TAG, "audio gap: %d ms, %d ms was left to play, %s", (int)(gap / 1000), s_gaps.left_ms,
+                 speech ? "in Muse's speech" : "in silence");
+    }
+    s_gaps.last_us = now;
+    s_gaps.audible = audible;
+}
+
 static void play(const muse_vc_event_t &ev, int64_t now)
 {
     if (!taking_audio()) {
@@ -1181,6 +1215,9 @@ static void play(const muse_vc_event_t &ev, int64_t now)
         s_bad_audio++;
         return;
     }
+    if (!s_ptt) {
+        note_gap(audible, now);
+    }
     if (!s_ptt && !muse_vc_hands_free_audio(s_gate, ev.response_id, audible)) {
         s_down = before;   /* no interpolation from a discarded packet */
         ++s_retired_audio;
@@ -1221,6 +1258,7 @@ static void play(const muse_vc_event_t &ev, int64_t now)
     s_last_pcm_us = now;
     s_pcm_written += xStreamBufferSend(s_out, s_pcm, bytes, 0) / sizeof(int16_t);
     s_frames_out++;
+    s_gaps.left_ms = (int)(xStreamBufferBytesAvailable(s_out) / sizeof(int16_t) * 1000 / MUSE_VC_MIC_RATE);
 }
 
 static void on_line(void *ctx, const char *line, size_t len)
@@ -1583,6 +1621,7 @@ static bool begin_call(uint32_t gen)
     s_drop = false;
     s_end_was_sent = s_end_final = false;
     s_bad_lines = s_bad_audio = s_dropped_audio = s_frames_out = 0;
+    s_gaps = {};
     if (s_quit.load() || s_end_gen.load() == gen) {
         /* Quit, or hung up, while the platform kept the record: never place the call, and keep nothing of it. */
         saved_clear(id);

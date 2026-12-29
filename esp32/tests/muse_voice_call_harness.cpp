@@ -1017,6 +1017,24 @@ static void send_fails(void)
     assert(!muse_voice_call_busy());
 }
 
+/* Audio packets that come late: each long wait is logged, and the call's end sums them up. */
+static void audio_gaps(void)
+{
+    int64_t id = live_call();
+    line(id, cavd(8000));
+    s_now += 40000;
+    line(id, cavd(8000));
+    s_now += 1200000;      /* the link stalls in the middle of the reply */
+    line(id, cavd(8000));
+    s_now += 200000;       /* short: not one */
+    line(id, cavd(0));
+    s_now += 300000;       /* between silent packets */
+    line(id, cavd(0));
+    s_now += 500000;
+    lose_connection();
+    expect_event(MUSE_VOICE_CALL_EV_ENDED);
+}
+
 /* Hung up while the session is stuck on a stalled transfer: it takes no command, gives the connection up
  * (io_wait_over()), and the call ends as hung up, its end-call kept for the next connection. */
 static void hang_up_while_stuck(void)
@@ -4689,7 +4707,7 @@ int main(int argc, char **argv)
                                     ptt_stop_paced_eof_ack, ptt_stop_paced_output_only, ptt_stop_no_progress_deadline,
                                     ptt_stop_paced_interrupts, hands_free_working,
                                     hands_free_interrupted_settle, hands_free_early_media_and_keep_cap, long_call_captions, hands_free_playout, caption_waits_for_speaker,
-                                    caption_not_utf8, hang_up_while_connecting, hang_up_while_stuck, settle_gate, saved_lifecycle, quit_open_call,
+                                    caption_not_utf8, hang_up_while_connecting, hang_up_while_stuck, audio_gaps, settle_gate, saved_lifecycle, quit_open_call,
                                     quit_unanswered, quit_idle, saved_crash, saved_restart, saved_restart_bounded,
                                     saved_nothing, device_barge_in,
                                     device_barge_in_resync, device_barge_in_late_done, quit_pending_start,

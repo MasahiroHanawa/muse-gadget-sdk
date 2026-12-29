@@ -434,7 +434,7 @@ class VoiceCallSession(unittest.TestCase):
              'ptt_stop_paced_ack_only', 'ptt_stop_paced_ack_eof', 'ptt_stop_paced_eof_ack', 'ptt_stop_paced_output_only',
              'ptt_stop_no_progress_deadline', 'ptt_stop_paced_interrupts', 'hands_free_working',
              'hands_free_interrupted_settle', 'hands_free_early_media_and_keep_cap', 'long_call_captions', 'hands_free_playout', 'caption_waits_for_speaker',
-             'caption_not_utf8', 'hang_up_while_connecting', 'hang_up_while_stuck', 'settle_gate', 'saved_lifecycle', 'quit_open_call', 'quit_unanswered',
+             'caption_not_utf8', 'hang_up_while_connecting', 'hang_up_while_stuck', 'audio_gaps', 'settle_gate', 'saved_lifecycle', 'quit_open_call', 'quit_unanswered',
              'quit_idle', 'saved_crash', 'saved_restart', 'saved_restart_bounded', 'saved_nothing', 'device_barge_in',
              'device_barge_in_resync', 'device_barge_in_late_done', 'quit_pending_start', 'quit_while_connecting',
              'quit_unconfirmed', 'saved_overlong', 'quit_while_saving', 'quit_after_restore', 'hang_up_while_saving',
@@ -1028,6 +1028,19 @@ class VoiceCallSession(unittest.TestCase):
 
     def test_hang_up_before_start(self):
         self.run_case('hang_up_before_start')
+
+    def test_long_waits_for_audio_are_logged(self):
+        ran = subprocess.run([str(self.binary), str(self.CASES.index('audio_gaps'))], capture_output=True, text=True,
+                             env=ENV)
+        self.assertEqual(ran.returncode, 0, ran.stderr[-4000:])
+        gaps = [l.split('muse_call: ')[1] for l in ran.stderr.splitlines() if 'audio gap' in l or 'call audio' in l]
+        self.assertEqual(gaps, [
+            "audio gap: 1200 ms, 80 ms was left to play, in Muse's speech",
+            "audio gap: 300 ms, 160 ms was left to play, in silence",
+            "call audio: 2 gaps (1 in Muse's speech), 1500 ms in all, longest 1200 ms; the last packet 500 ms before the end"])
+
+    def test_a_hang_up_while_the_session_is_stuck_ends_the_call(self):
+        self.run_case('hang_up_while_stuck')
 
     def test_a_start_waits_for_the_link_to_settle(self):
         self.run_case('settle_gate')
