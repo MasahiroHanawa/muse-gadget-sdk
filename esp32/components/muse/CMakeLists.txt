@@ -379,6 +379,10 @@ if(CONFIG_MUSE_ENABLED)
     if(CONFIG_MUSE_APP_VIEW)
         list(APPEND srcs "muse_app_view.c")   # the screen an app draws on (components/muse_apps)
     endif()
+    if(CONFIG_MUSE_LAN_AUDIO)
+        list(APPEND srcs "muse_lan_audio.c")   # Muse's voice to a browser on the network
+        list(APPEND embed "muse_lan_audio.html")
+    endif()
     # Shared core, independent of board selection. Keep it after the BSP so
     # Watcher's independently retained recovery markers keep their link order.
     list(APPEND srcs "muse_lvgl_hold.c")   # who stops LVGL (the screen off, video)

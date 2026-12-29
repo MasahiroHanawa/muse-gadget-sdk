@@ -31,6 +31,7 @@
 
 #include "muse_audio_dma.h"
 #include "muse_board.h"
+#include "muse_lan_audio.h"
 #include "muse_mem.h"
 #include "muse_mirror_audio.h"
 #include "muse_settings.h"
@@ -637,11 +638,14 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
     return ESP_OK;
 }
 
+static esp_err_t write_out(const int16_t *mono, size_t frames);
+
 esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
 {
     if (!s_chain || !frames) {
         return muse_audio_write_chained(mono, frames);
     }
+    muse_lan_audio_push(mono, frames);   /* before the chain, which is for the gadget's small speaker */
     int64_t now = esp_timer_get_time();
     if (now - s_chain_us > CHAIN_IDLE_US) {
         muse_spk_chain_reset(s_chain);   /* (a tail it still held was the end of a sound long gone) */
@@ -652,7 +656,7 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
         size_t n = frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames;
         memcpy(piece, mono, n * sizeof(int16_t));
         muse_spk_chain_run(s_chain, piece, n, MUSE_AUDIO_RATE);
-        err = muse_audio_write_chained(piece, n);
+        err = write_out(piece, n);
         mono += n;
         frames -= n;
     }
@@ -670,6 +674,7 @@ void muse_audio_write_end(void)
 
 void muse_audio_write_drop(void)
 {
+    muse_lan_audio_flush();
     if (s_chain) {
         muse_spk_chain_reset(s_chain);
     }
@@ -677,7 +682,14 @@ void muse_audio_write_drop(void)
 
 esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
 {
+    muse_lan_audio_push(mono, frames);
+    return write_out(mono, frames);
+}
+
+static esp_err_t write_out(const int16_t *mono, size_t frames)
+{
     bool mirror_only = muse_mirror_audio_playback(mono, frames);
+    mirror_only |= muse_lan_audio_mutes_speaker();   /* silence at the same pace: it still times the captions */
     if (muse_board->mic_init) {
         (void)mono;
         vTaskDelay(pdMS_TO_TICKS((frames * 1000 + MUSE_AUDIO_RATE - 1) / MUSE_AUDIO_RATE));

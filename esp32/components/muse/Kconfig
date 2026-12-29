@@ -999,6 +999,18 @@ menu "Muse"
             On Muse UI boards, static avatar and audio buffers move to PSRAM
             to leave internal DMA memory for the live audio path.
 
+    config MUSE_LAN_AUDIO
+        bool "Muse's voice to a browser on the same network (experimental)"
+        depends on MUSE_VOICE_SESSION && SPIRAM && MUSE_ENABLED
+        default n
+        help
+            For listening on earphones: the USB console's lan.audio=1 starts
+            a small HTTP server on port 7780 and prints an address with a
+            random key. A browser that opens it plays what the speaker would,
+            and the speaker stays silent meanwhile (lan.audio=both keeps it
+            on). The sound goes over the local network unencrypted, to
+            whoever has the address. Off at every boot.
+
     config MUSE_VOICE_NOTE_TOGGLE
         bool "Press once to record a voice note, press again to send"
         depends on MUSE_ENABLED && !MUSE_REALTIME_VOICE

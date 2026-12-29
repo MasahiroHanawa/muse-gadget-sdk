@@ -78,6 +78,7 @@
 #include "muse_ui.h"
 #include "muse_local_press.h"
 #include "muse_passcode.h"
+#include "muse_lan_audio.h"
 #include "muse_link.h"
 #include "muse_mem.h"
 #include "muse_settings.h"
@@ -1212,6 +1213,8 @@ static bool glue_link_console(const char *line) {
         atomic_store(&s_bench_hop, true);
         return true;
     }
+    // lan.audio=1|both|0, lan.audio?: Muse's voice to a browser (muse_lan_audio.h).
+    if (muse_lan_audio_console(line)) return true;
     // log.dump: what happened off the cable (walk_log.h).
     if (!strcmp(line, "log.dump")) {
         walk_log_dump();

@@ -42,7 +42,7 @@ static bool wanted(uint32_t *token) {
 
 static bool keep(const char *line) {
     static const char *const tags[] = { "link.wifi:", "link.muse:", "wifi:", "muse_call:", "muse_chat_session:",
-                                        "muse_input:", "muse_voice:", "muse_battery:" };
+                                        "muse_input:", "muse_voice:", "muse_battery:", "muse_lan_audio:" };
     const char *tag = strstr(line, ") ");
     if (!tag) return false;
     for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {

@@ -215,6 +215,10 @@ fi
 if [ -n "${MUSE_MIRROR:-}" ]; then
     B=$B-mirror; defaults="$defaults;devices/sdkconfig.muse-mirror"
 fi
+if [ -n "${MUSE_LAN_AUDIO:-}" ]; then
+    # Muse's voice to a browser on the same network (components/muse/muse_lan_audio.h).
+    B=$B-lanaudio; defaults="$defaults;devices/sdkconfig.muse-lan-audio"
+fi
 if [ "${MUSE_AVATAR_RENDERING:-}" = 1 ]; then
     case $target in esp32s3|esp32p4) ;; *) echo "avatar rendering requires an S3 or P4 UI board" >&2; exit 2 ;; esac
     B=$B-avatar-rendering; defaults="$defaults;devices/sdkconfig.muse-avatar-rendering"
