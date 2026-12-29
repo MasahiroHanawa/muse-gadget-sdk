@@ -37,6 +37,7 @@
 #include "muse_audio.h"
 #include "muse_audio_dma.h"
 #include "muse_audio_tx.h"
+#include "muse_lan_audio.h"
 #include "muse_board.h"
 
 #if CONFIG_MUSE_GADGET_BLE_AUDIO   /* the clear's only caller is the musegadgets player (mg_glue.c) */
@@ -104,6 +105,7 @@ void muse_audio_tx_note_write(const int16_t *mono, size_t frames, bool mute)
 
 size_t muse_audio_speaker_clear(int16_t *keep, size_t max)
 {
+    muse_lan_audio_flush();   /* a browser on the network holds some of it too */
     if (!s_tx_on) {
         return 0;
     }

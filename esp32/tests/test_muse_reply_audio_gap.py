@@ -111,6 +111,7 @@ size_t muse_chat_turn_read(int16_t *buf,size_t frames,int wait_ms) {
 }
 static float muse_audio_level(const int16_t *buf,size_t n) { (void)buf; (void)n; return 0; }
 static void muse_audio_write_end(void) {}   /* the speech chain's tail */
+static void muse_lan_audio_flush(void) {}
 static void muse_audio_write(const int16_t *buf,size_t n) {
     (void)buf; (void)n;
     if (step!=1 && step!=4) silence_writes++;

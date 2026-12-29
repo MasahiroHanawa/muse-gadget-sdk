@@ -638,14 +638,21 @@ esp_err_t muse_audio_read(int16_t *mono, size_t frames)
     return ESP_OK;
 }
 
-static esp_err_t write_out(const int16_t *mono, size_t frames);
+static esp_err_t write_out(const int16_t *mono, size_t frames, bool elsewhere);
+
+/* Sound the user has turned off, whoever would hear it. */
+static bool user_muted(void)
+{
+    return !muse_settings_speaker_on() || muse_motion_quiet();
+}
 
 esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
 {
     if (!s_chain || !frames) {
         return muse_audio_write_chained(mono, frames);
     }
-    muse_lan_audio_push(mono, frames);   /* before the chain, which is for the gadget's small speaker */
+    /* Before the chain, which is for the gadget's small speaker. Once for the whole sound: its pieces go one way. */
+    bool elsewhere = muse_lan_audio_push(mono, frames, user_muted());
     int64_t now = esp_timer_get_time();
     if (now - s_chain_us > CHAIN_IDLE_US) {
         muse_spk_chain_reset(s_chain);   /* (a tail it still held was the end of a sound long gone) */
@@ -656,7 +663,7 @@ esp_err_t muse_audio_write(const int16_t *mono, size_t frames)
         size_t n = frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames;
         memcpy(piece, mono, n * sizeof(int16_t));
         muse_spk_chain_run(s_chain, piece, n, MUSE_AUDIO_RATE);
-        err = write_out(piece, n);
+        err = write_out(piece, n, elsewhere);
         mono += n;
         frames -= n;
     }
@@ -682,14 +689,14 @@ void muse_audio_write_drop(void)
 
 esp_err_t muse_audio_write_chained(const int16_t *mono, size_t frames)
 {
-    muse_lan_audio_push(mono, frames);
-    return write_out(mono, frames);
+    return write_out(mono, frames, muse_lan_audio_push(mono, frames, user_muted()));
 }
 
-static esp_err_t write_out(const int16_t *mono, size_t frames)
+/* elsewhere: a browser has it, so silence here at the same pace (it still times the captions). */
+static esp_err_t write_out(const int16_t *mono, size_t frames, bool elsewhere)
 {
     bool mirror_only = muse_mirror_audio_playback(mono, frames);
-    mirror_only |= muse_lan_audio_mutes_speaker();   /* silence at the same pace: it still times the captions */
+    mirror_only |= elsewhere;
     if (muse_board->mic_init) {
         (void)mono;
         vTaskDelay(pdMS_TO_TICKS((frames * 1000 + MUSE_AUDIO_RATE - 1) / MUSE_AUDIO_RATE));
@@ -701,7 +708,7 @@ static esp_err_t write_out(const int16_t *mono, size_t frames)
     /* Speaker off still plays silence at the same pace, so captions timed to
      * the audio scroll as if it were heard. */
     while (frames) {
-        bool mute = mirror_only || !muse_settings_speaker_on() || muse_motion_quiet();
+        bool mute = mirror_only || user_muted();
         /* Pieces that stay in one DMA buffer, so a barge-in's clear knows where each went (muse_audio_tx.h). */
         size_t n = muse_audio_tx_note_begin(frames > MUSE_AUDIO_CHUNK ? MUSE_AUDIO_CHUNK : frames);
         for (size_t i = 0; i < n; i++) {

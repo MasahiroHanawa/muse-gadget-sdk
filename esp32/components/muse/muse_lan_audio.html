@@ -7,10 +7,37 @@ label{display:block;margin:1.2em 0}input[type=range]{width:100%}pre{font:14px ui
 <label>ためる量 <b id="tv"></b> ms<input id="t" type="range" min="60" max="600" step="20" value="60"></label>
 <label><input id="bg" type="checkbox" checked> 画面を消しても鳴らす</label><pre id="o">停止中</pre>
 <script>
-const $=i=>document.getElementById(i),RATE=16000;
-let ctx,out,next=0,live=[],gaps=0,skips=0,lost=0,base=null,late=0,last=0,state='停止中',stop=null;
+const $=i=>document.getElementById(i),RATE=16000,KEY=location.hash.slice(1);
+let ctx,out,el,next=0,live=[],gaps=0,skips=0,lost=0,cut=null,base=null,late=0,last=0,state='停止中',run=null,said='',log=[];
 $('t').oninput=()=>$('tv').textContent=$('t').value;$('t').oninput();
-const target=()=>$('t').value/1000;
+const target=()=>$('t').value/1000,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// HMAC-SHA256 here: browsers keep crypto.subtle from pages without HTTPS.
+const K=[],H0=[];
+(()=>{const f=x=>(x-Math.floor(x))*4294967296|0;
+ for(let n=2;K.length<64;n++){let p=1;for(let i=2;i*i<=n;i++)if(n%i===0){p=0;break}
+  if(p){if(H0.length<8)H0.push(f(Math.sqrt(n)));K.push(f(Math.cbrt(n)))}}})();
+function sha(m){
+ const l=m.length,b=new Uint8Array((l+72)>>6<<6),v=new DataView(b.buffer),w=new Int32Array(64),h=H0.slice(),r=(x,n)=>x>>>n|x<<32-n;
+ b.set(m);b[l]=128;v.setUint32(b.length-4,l*8);
+ for(let o=0;o<b.length;o+=64){
+  for(let i=0;i<64;i++)w[i]=i<16?v.getInt32(o+4*i):
+   w[i-16]+w[i-7]+(r(w[i-15],7)^r(w[i-15],18)^w[i-15]>>>3)+(r(w[i-2],17)^r(w[i-2],19)^w[i-2]>>>10);
+  let[A,B,C,D,E,F,G,J]=h;
+  for(let i=0;i<64;i++){
+   const x=J+(r(E,6)^r(E,11)^r(E,25))+(E&F^~E&G)+K[i]+w[i]|0,y=(r(A,2)^r(A,13)^r(A,22))+(A&B^A&C^B&C)|0;
+   J=G;G=F;F=E;E=D+x|0;D=C;C=B;B=A;A=x+y|0}
+  [A,B,C,D,E,F,G,J].forEach((x,i)=>h[i]=h[i]+x|0)}
+ const d=new Uint8Array(32),e=new DataView(d.buffer);h.forEach((x,i)=>e.setInt32(4*i,x));return d}
+const hex=b=>[...b].map(x=>x.toString(16).padStart(2,'0')).join('');
+function mac(t){
+ const e=new TextEncoder(),k=new Uint8Array(64);k.set(e.encode(KEY));
+ const j=(p,m)=>{const a=new Uint8Array(64+m.length);a.set(k.map(x=>x^p));a.set(m,64);return sha(a)};
+ return hex(j(0x5c,j(0x36,e.encode(t))))}
+const id=()=>hex(crypto.getRandomValues(new Uint8Array(16)));
+// The key stays here: only a proof of it goes out, for the gadget's own nonce.
+async function ask(at,what,me,signal){
+ const n=await(await fetch(at+'/n',{signal,cache:'no-store'})).text();
+ return{n,r:await fetch(at+'/'+what+'/'+me+'/'+n+'/'+mac(what+n+me),{signal,cache:'no-store'})}}
 function flush(){for(const s of live)try{s.stop()}catch(e){}live=[];next=0}
 function play(ms,pcm){
  const now=ctx.currentTime,run=last&&((ms-last)>>>0)<150;last=ms;
@@ -21,40 +48,63 @@ function play(ms,pcm){
  const s=ctx.createBufferSource();s.buffer=b;s.connect(out);s.start(next);next+=pcm.length/RATE;
  live.push(s);s.onended=()=>{live=live.filter(x=>x!==s)}}
 function packet(v){
- const type=v.getUint16(2,true),ms=v.getUint32(4,true),n=v.getUint16(8,true);lost=v.getUint16(10,true);
+ const k=v.getUint16(2,true),ms=v.getUint32(4,true),n=v.getUint16(8,true);lost=v.getUint16(10,true);
  const t=performance.now()-ms;if(base===null||t<base)base=t;late=Math.max(late,t-base);
- if(type===1)flush();
- if(type===0){const p=new Int16Array(n);for(let i=0;i<n;i++)p[i]=v.getInt16(12+2*i,true);play(ms,p)}}
-async function run(){
- stop={abort(){this.now&&this.now.abort()}};
- while(stop){const c=stop.now=new AbortController();
+ if(cut!==null&&k!==cut)flush();cut=k;
+ if(n){const p=new Int16Array(n);for(let i=0;i<n;i++)p[i]=v.getInt16(12+2*i,true);play(ms,p)}}
+async function listen(me){
+ const mine=()=>run===me;let refused=0;
+ while(mine()){const c=me.now=new AbortController();
  // The gadget sends something every second: 5 s of nothing (it changed networks, say) starts again.
- let dog;const pet=()=>{clearTimeout(dog);dog=setTimeout(()=>c.abort(),5000)};pet();
+ let dog;const pet=()=>{clearTimeout(dog);dog=setTimeout(()=>c.abort(),5000)};
  try{
-  state='接続中';const r=await fetch(location.pathname+'/s',{signal:c.signal,cache:'no-store'});
-  if(!r.ok)throw 0;state='つながっています';base=null;last=0;
+  // Only while this phone can play: the gadget's own speaker is silent as long as it's connected.
+  if(ctx.state!=='running'){state='音を出せません。画面に触れてください';ctx.resume().catch(()=>{});await sleep(1000);continue}
+  pet();state='接続中';const{r}=await ask('','s',me.id,c.signal);if(!mine())break;
+  if(r.status===409)return stop('ほかの画面で聞いています');
+  if(r.status===403&&++refused>1)return stop('このリンクは使えません。本体のQRコードを読み直してください');
+  if(!r.ok)throw 0;
+  refused=0;state='つながっています';base=cut=null;last=0;
   const rd=r.body.getReader();let buf=new Uint8Array(0);
-  for(;;){const{done,value}=await rd.read();if(done)break;pet();
+  for(;;){const{done,value}=await rd.read();if(done||!mine())break;pet();
    const j=new Uint8Array(buf.length+value.length);j.set(buf);j.set(value,buf.length);let at=0;
    while(j.length-at>=12){const v=new DataView(j.buffer,at),len=12+2*v.getUint16(8,true);
     if(j.length-at<len)break;packet(v);at+=len}
    buf=j.slice(at)}
- }catch(e){}
- clearTimeout(dog);
- if(stop){state='切れました。つなぎ直します';await new Promise(r=>setTimeout(r,1000))}}}
+ }catch(e){}finally{clearTimeout(dog);c.abort()}
+ if(mine()){flush();state='切れました。つなぎ直します';await sleep(1000)}}}
+function stop(why){
+ // The button first: whatever the phone's audio does below, the next press starts afresh.
+ const r=run,x=ctx,a=el;run=ctx=el=null;state=why;$('go').textContent='聞く';
+ try{flush()}catch(e){}
+ try{if(r&&r.now)r.now.abort()}catch(e){}
+ try{if(a){a.pause();a.srcObject=null}}catch(e){}
+ try{if(x){x.onstatechange=null;x.close().catch(()=>{})}}catch(e){}}
 $('go').onclick=async()=>{
- if(stop){stop.abort();stop=null;flush();ctx.close();state='停止中';$('go').textContent='聞く';return}
- ctx=new AudioContext({sampleRate:RATE});gaps=skips=0;out=ctx.destination;
- if($('bg').checked){const m=ctx.createMediaStreamDestination(),a=new Audio();a.srcObject=m.stream;out=m;a.play()}
- ctx.resume();$('go').textContent='止める';run()};
-// Opened by its address: move to its name, the same on every network, where the phone can reach it.
+ if(run)return stop('停止中');
+ if(!/^[0-9a-f]{32}$/.test(KEY)){state='リンクが欠けています。本体のQRコードを読み直してください';return}
+ const me=run={id:id(),now:null};$('go').textContent='止める';state='準備中';gaps=skips=0;
+ let x;try{x=ctx=new AudioContext({sampleRate:RATE})}catch(e){return stop('音を準備できません。ページを読み直してください')}
+ out=x.destination;x.resume().catch(()=>{});
+ // It stopped playing (a phone call, say) and stays so: let go, so the gadget speaks again.
+ x.onstatechange=()=>{if(x.state!=='running')setTimeout(()=>{if(run===me&&x.state!=='running'&&me.now)me.now.abort()},3000)};
+ if($('bg').checked){const m=x.createMediaStreamDestination(),a=el=new Audio();a.srcObject=m.stream;
+  try{await Promise.race([a.play(),sleep(3000).then(()=>{throw 0})]);if(run!==me)return;out=m}catch(e){if(run!==me)return;a.pause();el=null;$('bg').checked=false}}
+ listen(me)};
+document.addEventListener('visibilitychange',()=>{if(ctx&&ctx.state!=='running')ctx.resume().catch(()=>{})});
+document.addEventListener('click',()=>{if(ctx&&ctx.state!=='running')ctx.resume().catch(()=>{})});
+// Opened by its address: move to its name, the same on every network, once what answers there proves it has the key.
 (async()=>{try{
- const get=(u,ms)=>{const c=new AbortController();setTimeout(()=>c.abort(),ms);return fetch(u,{signal:c.signal,cache:'no-store'})};
- const h=await(await get(location.pathname+'/h',4000)).text();
- if(!h||h===location.hostname)return;
- const u='http://'+h+':'+location.port+location.pathname;
- if((await get(u+'/h',4000)).ok&&!stop)location.replace(u)}catch(e){}})();
-setInterval(()=>{const q=ctx&&next?Math.max(0,next-ctx.currentTime)*1000:0;
+ if(!KEY)return;
+ const know=async at=>{const c=new AbortController(),me=id(),t=setTimeout(()=>c.abort(),4000);
+  try{const{n,r}=await ask(at,'h',me,c.signal);if(!r.ok)return'';
+   const[h,p]=(await r.text()).split(' ');return p===mac('H'+n+me)?h:''}finally{clearTimeout(t)}};
+ const h=await know('');if(!h||h===location.hostname)return;
+ const u='http://'+h+':'+location.port;
+ if(await know(u)===h&&!run)location.replace(u+'/#'+KEY)}catch(e){}})();
+setInterval(()=>{const st=state+(ctx?' ['+ctx.state+']':'');
+ if(st!==said){said=st;log.push(new Date().toTimeString().slice(0,8)+' '+st);log=log.slice(-12)}
+ const q=ctx&&next?Math.max(0,next-ctx.currentTime)*1000:0;
  $('o').textContent=state+'\n途切れ      '+gaps+' 回\n飛ばし      '+skips+'\n本体側の欠け '+lost+
- '\nたまり      '+q.toFixed(0)+' ms\n到着の遅れ  '+late.toFixed(0)+' ms（この1秒の最大）';late=0},1000);
+ '\nたまり      '+q.toFixed(0)+' ms\n到着の遅れ  '+late.toFixed(0)+' ms（この1秒の最大）\n\n'+log.join('\n');late=0},1000);
 </script></html>

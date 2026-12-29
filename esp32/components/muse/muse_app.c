@@ -159,6 +159,7 @@ void muse_app_run(const muse_board_t *board)
 #if CONFIG_MUSE_VIDEO_WIFI
     muse_video_wifi_start();
 #endif
+    muse_lan_audio_init();   /* Muse's voice to a browser, if left on: before the UI and console that turn it */
     ESP_ERROR_CHECK(muse_ui_start());
 #if CONFIG_MUSE_BOARD_WXM_WG1200
     /* After muse_ui_start(): ST7701S 9-bit SPI init bit-bangs and releases
@@ -194,7 +195,6 @@ void muse_app_run(const muse_board_t *board)
 
     muse_f2_boot();   /* the F2 flash check, when armed (muse_f2.h) */
     muse_chat_start();
-    muse_lan_audio_init();   /* Muse's voice to a browser, if left on */
     /* Home Link owns the radios; these just hand it the saved settings. */
     muse_wifi_apply();
     muse_ble_apply();

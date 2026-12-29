@@ -367,6 +367,8 @@ static bool s_set_up_unreadable;       /* the setup marker can't be read: counte
 static inline bool config_setup_complete(void) { return s_set_up; }
 static inline bool config_setup_complete_or_unreadable(void) { return s_set_up || s_set_up_unreadable; }
 #include "app_passcode_forget.inc"
+static int s_lan_forgets;
+void muse_lan_audio_forget(void) { s_lan_forgets++; }
 void muse_wakeword_set_enabled(bool on) { s_listening = on; }
 void muse_settings_set_photo_notes(bool on) { s_photo_notes = on; }
 void muse_settings_set_voice_notes(bool on) { s_voice_notes = on; }
@@ -1064,6 +1066,9 @@ static void the_mic_and_camera_stop_at_once(void) {
     s_listening = s_photo_notes = s_voice_notes = true;
     assert(owner_data_forget("BLE unpair", true));
     assert(!s_listening && !s_photo_notes && !s_voice_notes);
+#if CONFIG_MUSE_LAN_AUDIO
+    assert(s_lan_forgets > 0);   /* a browser on the network hears no more, before any restart */
+#endif
     printf("the microphone and camera stop at once\n");
 }
 #endif

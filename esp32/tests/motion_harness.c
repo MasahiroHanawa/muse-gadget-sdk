@@ -74,7 +74,6 @@ static esp_err_t closed_wait(size_t frames) { (void)frames; return ESP_FAIL; }
 static size_t muse_audio_tx_note_begin(size_t n) { return n; }
 static void muse_audio_tx_note_write(const int16_t *pcm, size_t n, bool mute) { (void)pcm; (void)n; (void)mute; }
 #include "muse_lan_audio.h"   /* off here: its no-ops */
-static esp_err_t write_out(const int16_t *mono, size_t frames);
 #include "motion_audio_write.inc"
 #define muse_audio_write muse_audio_write_chained   /* no speech chain here: the speaker path itself */
 

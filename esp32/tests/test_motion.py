@@ -68,7 +68,9 @@ class MotionTests(unittest.TestCase):
         start = board.index("static esp_err_t motion_enable(")
         (tmp / "s3_18_motion.inc").write_text(board[start:board.index("#endif", start)])
         audio = (MUSE / "muse_audio.c").read_text()
+        muted = audio.index("static esp_err_t write_out(const int16_t *mono, size_t frames, bool elsewhere);")
         (tmp / "motion_audio_write.inc").write_text(
+            audio[muted:audio.index("\n}\n", muted) + 3] +
             audio[audio.index("esp_err_t muse_audio_write_chained("):audio.index("float muse_audio_dbfs(")])
         binary = tmp / "motion"
         built = subprocess.run([

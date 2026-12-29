@@ -37,6 +37,9 @@
 #if CONFIG_MUSE_GADGET_BLE_AUDIO
 #include "mg_glue.h"
 #endif
+#if CONFIG_MUSE_LAN_AUDIO
+#include "muse_lan_audio.h"
+#endif
 #if CONFIG_MUSE_BOARD_WXM_WG1200
 #include "wg1200_weather.h"
 #endif
@@ -459,6 +462,9 @@ static bool forget(const char *why, bool forget_wifi, bool owned)
 #endif
 #if CONFIG_MUSE_PHOTO_NOTES
     muse_settings_set_photo_notes(false);
+#endif
+#if CONFIG_MUSE_LAN_AUDIO
+    muse_lan_audio_forget();   /* the last owner's browser hears no more */
 #endif
 #if CONFIG_MUSE_ENABLED
     muse_settings_set_voice_notes(false);   /* recording to send later */

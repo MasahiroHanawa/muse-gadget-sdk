@@ -38,6 +38,7 @@
 #include "muse_board.h"
 #include "muse_chat.h"
 #include "muse_input.h"
+#include "muse_lan_audio.h"
 #include "muse_passcode.h"
 #include "muse_mem.h"
 #if CONFIG_MUSE_PHOTO_NOTES
@@ -1502,6 +1503,7 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
         }
         if (got_event(MUSE_PTT_DOWN)) {
             ESP_LOGI(TAG, "reply interrupted");
+            muse_lan_audio_flush();
             atomic_store(&s_reply_waiting, false);
             muse_chat_turn_cancel();
             muse_state_set_progress(0);
@@ -1513,6 +1515,7 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
         if (call_kept() && (!note || *delivered)) {   /* a call asked for: the reply stops for it, as for a press (the
                                                        * voice loop starts it), once any note is with Muse */
             ESP_LOGI(TAG, "reply interrupted by a call");
+            muse_lan_audio_flush();
             atomic_store(&s_reply_waiting, false);
             muse_chat_turn_cancel();
             muse_state_set_progress(0);
@@ -1595,6 +1598,7 @@ static bool chat_reply(bool *delivered, const char *opening, bool note)
         for (int elapsed = 0; elapsed < REPLY_COMPLETE_HOLD_MS; elapsed += REPLY_COMPLETE_POLL_MS) {
             if (got_event(MUSE_PTT_DOWN)) {
                 ESP_LOGI(TAG, "reply interrupted after completion");
+                muse_lan_audio_flush();
                 atomic_store(&s_reply_waiting, false);
                 muse_chat_turn_cancel();
                 muse_state_set_progress(0);
@@ -2401,6 +2405,7 @@ static void call_input(call_ui_t *c)
         if (ev.type == MUSE_PTT_DOWN) {
             sounds_drop_for_press();   /* a press in a call stops a sound waiting for it to end, as any does */
         }
+        if (ev.type == MUSE_PTT_DOWN || ev.type == MUSE_PTT_END_CALL) muse_lan_audio_flush();   /* what a browser still holds */
         if (ev.type == MUSE_PTT_END_CALL || (!c->ptt && ev.type == MUSE_PTT_DOWN)) {
             c->hung_up = true;
         } else if (c->ptt && ev.type == MUSE_PTT_DOWN) {
@@ -2671,6 +2676,7 @@ static void run_call(bool ptt, size_t waking_chunks)
         }
 #endif
         if (flushed) {
+            muse_lan_audio_flush();
             caption_until = 0;
             reply_turn = false;   /* the reply talked over (or tapped away) is over */
             muse_vc_gate_flush(&c.gate, now);
@@ -2681,7 +2687,9 @@ static void run_call(bool ptt, size_t waking_chunks)
         }
         /* Full duplex: a muted speaker leaves no echo to converge on, so it holds the mic shut for none (half duplex
          * keeps the mic shut while Muse talks, as it always has). */
-        bool echo = !c.gate.full_duplex || (muse_settings_speaker_on() && !muse_motion_quiet());
+        bool heard = muse_settings_speaker_on() && !muse_motion_quiet() &&
+                     !muse_lan_audio_mutes_speaker();   /* by the gadget's own mic: not on a phone's earphones */
+        bool echo = !c.gate.full_duplex || heard;
         if (n) muse_vc_gate_playout(&c.gate, echo ? out : silence, n, now, CALL_SPEAKER_LAG_US);
         if (!ptt && n && echo && c.live && !c.hung_up && !c.server_hold &&
             muse_vc_peak(out, n) >= MUSE_VC_AUDIBLE_PEAK) {
@@ -2704,8 +2712,8 @@ static void run_call(bool ptt, size_t waking_chunks)
              * board with a speaker speech chain (muse_audio_write) the
              * reference is this PCM, before the chain. */
             size_t clean_n = muse_aec_feed(aec, aec_mic ? s_chunk : silence,
-                          n && muse_settings_speaker_on() && !muse_motion_quiet() ? out : silence,
-                          muse_settings_speaker_on() && !muse_motion_quiet() ? n : 0);
+                          n && heard ? out : silence,
+                          heard ? n : 0);
             if (clean_n && aec_mic) {
                 int16_t *clean = muse_aec_output(aec);
                 /* Below the near-end speech floor, a residual during

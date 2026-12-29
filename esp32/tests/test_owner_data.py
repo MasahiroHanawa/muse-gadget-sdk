@@ -50,12 +50,13 @@ BUILDS = {
     "apps and avatar": ["CONFIG_MUSE_WASM_APPS", "CONFIG_MUSE_AVATAR_SYNC"],
     "face-only pixel pack": ["CONFIG_MUSE_PIXEL_AVATAR"],
     "WG1200": ["CONFIG_MUSE_BOARD_WXM_WG1200"],
-    "Muse UI, wake word and photo notes": ["CONFIG_MUSE_ENABLED", "CONFIG_MUSE_WAKEWORD_ENABLE", "CONFIG_MUSE_PHOTO_NOTES"],
+    "Muse UI, wake word and photo notes": ["CONFIG_MUSE_ENABLED", "CONFIG_MUSE_WAKEWORD_ENABLE", "CONFIG_MUSE_PHOTO_NOTES",
+                                           "CONFIG_MUSE_LAN_AUDIO"],
 }
 
 HEADERS = ["esp_log.h", "esp_partition.h", "nvs.h", "freertos/FreeRTOS.h", "freertos/task.h", "muse_apps.h",
            "mg_glue.h", "muse_avatar.h", "wg1200_weather.h", "muse_wakeword_glue.h", "muse_settings.h",
-           "muse_restart.h"]
+           "muse_restart.h", "muse_lan_audio.h"]
 
 # The partitions an owner change erases: the owner's. Any other a table holds is the unit's or a vendor's
 # (MUSE_KEEP_PARTITIONS, or firmware state and NVS by subtype).

@@ -2297,11 +2297,13 @@ static void build_ear_page(lv_obj_t *tile)
     s_ear_sw = switch_row(list, "Play on phone", muse_lan_audio_on(), on_ear_sw);
     s_ear_status = note(list, "");
     s_ear_qr = lv_qrcode_create(list);
-    lv_qrcode_set_size(s_ear_qr, 240);
-    lv_qrcode_set_quiet_zone(s_ear_qr, true);
-    lv_qrcode_set_dark_color(s_ear_qr, lv_color_black());
-    lv_qrcode_set_light_color(s_ear_qr, lv_color_white());
-    lv_obj_add_flag(s_ear_qr, LV_OBJ_FLAG_HIDDEN);
+    if (s_ear_qr) {
+        lv_qrcode_set_size(s_ear_qr, 240);
+        lv_qrcode_set_quiet_zone(s_ear_qr, true);
+        lv_qrcode_set_dark_color(s_ear_qr, lv_color_black());
+        lv_qrcode_set_light_color(s_ear_qr, lv_color_white());
+        lv_obj_add_flag(s_ear_qr, LV_OBJ_FLAG_HIDDEN);
+    }
     s_ear_shown[0] = '\0';
     s_ear_new = button(list, "New link", COLOR_ACCENT, on_ear_new, NULL);
     note(list, "Anyone on this Wi-Fi with the link can listen. New link turns the old one off.");
@@ -2318,15 +2320,18 @@ static void tick_ear(void)
     if (!ready) {
         url[0] = '\0';
     }
-    if (strcmp(url, s_ear_shown)) {
+    if (s_ear_qr && strcmp(url, s_ear_shown)) {
         ready = ready && lv_qrcode_update(s_ear_qr, url, strlen(url)) == LV_RESULT_OK;
         lv_obj_set_flag(s_ear_qr, LV_OBJ_FLAG_HIDDEN, !ready);
-        strlcpy(s_ear_shown, url, sizeof(s_ear_shown));
+        strlcpy(s_ear_shown, ready ? url : "", sizeof(s_ear_shown));   /* one it couldn't draw is tried again */
     }
     lv_obj_set_flag(s_ear_new, LV_OBJ_FLAG_HIDDEN, !on);
-    const char *say = !on ? "Hear Muse on earphones connected to your phone."
+    const char *say = muse_lan_audio_unsaved() ? "Couldn't save this change. Try again before you restart."
+                    : !on ? "Hear Muse on earphones connected to your phone."
                     : !url[0] ? "Waiting for Wi-Fi..."
-                    : muse_lan_audio_listening() ? "Playing on your phone. The speaker here is silent."
+                    : muse_lan_audio_mutes_speaker() ? "Playing on your phone. The speaker here is silent."
+                    : muse_lan_audio_listening() ? "Playing on your phone and on the speaker here."
+                    : !s_ear_shown[0] ? "Couldn't draw the QR code. Trying again..."
                     : "Scan with a phone on the same Wi-Fi, or the phone sharing its own, then tap the button on the page.";
     if (strcmp(lv_label_get_text(s_ear_status), say)) {
         lv_label_set_text(s_ear_status, say);

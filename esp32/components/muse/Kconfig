@@ -1002,17 +1002,19 @@ menu "Muse"
     config MUSE_LAN_AUDIO
         bool "Muse's voice to a browser on the same network (experimental)"
         depends on MUSE_VOICE_SESSION && SPIRAM_XIP_FROM_PSRAM && MUSE_ENABLED && !MUSE_UI_FREEINK && !MUSE_VIDEO_WIFI
+        depends on !MUSE_GADGET_BLE_STANDALONE   # no network of its own
         select LV_USE_QRCODE
         default n
         help
             For listening on earphones: Settings > Sound > Earphones starts
             a small HTTP server on port 7780 and shows a QR code of its
-            address, which holds a random key. A browser that opens it plays
-            what the speaker would, and the speaker stays silent meanwhile.
+            link, which holds a random key that never goes over the network.
+            A browser that opens it plays what the speaker would, and the
+            speaker stays silent meanwhile.
             The page moves itself to http://muse-XXXXXX.local (mDNS), which
             stays the same on every network, where the phone can reach it.
             The sound goes over the local network unencrypted, to whoever
-            has the address. Off until turned on, then kept across restarts.
+            has the link; anyone who can watch that network can hear it. Off until turned on, then kept across restarts.
 
     config MUSE_VOICE_NOTE_TOGGLE
         bool "Press once to record a voice note, press again to send"
