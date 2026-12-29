@@ -6447,6 +6447,21 @@ void app_wifi_set_credentials(const char *ssid, const char *password, bool hidde
     }
 }
 
+bool app_wifi_choose(const char *ssid) {
+    wifi_known_list_t *list = wifi_known_snapshot();
+    int at = list ? find_saved_network(list, ssid) : -1;
+    bool ok = at == 0
+              || (at > 0 && wifi_known_remember(ssid, list->nets[at].password, list->nets[at].auth, -1));
+    wifi_known_drop(list);
+    if (!ok) {
+        ESP_LOGW(TAG, "a saved wifi network can't be joined as it's saved");
+        return false;
+    }
+    // The person's own change ends a trial: a revert never undoes it.
+    (void)wifi_known_trial_end();
+    return true;
+}
+
 bool app_wifi_forget(const char *ssid) {
     return wifi_known_forget(ssid);
 }

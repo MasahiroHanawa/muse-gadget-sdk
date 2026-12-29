@@ -1630,14 +1630,11 @@ static bool is_saved(const char *ssid)
     return false;
 }
 
-/* Joins a saved network with its saved password: an empty one keeps it
- * (app_wifi_set_credentials). The one in use stays as it is. */
+/* Joins a saved network with its saved password; with Wi-Fi off, nothing. */
 static void join_saved(const char *ssid)
 {
-    muse_wifi_status_t w;
-    muse_wifi_status(&w);
-    if (w.state != MUSE_WIFI_CONNECTED || strcmp(w.ssid, ssid)) {
-        muse_settings_set_wifi(ssid, "");
+    if (muse_settings_wifi_on()) {
+        muse_link_wifi_join(ssid);
     }
 }
 
@@ -1726,8 +1723,12 @@ static void on_proxy_save(lv_event_t *e) {
     set_text(s_proxy_status, s_proxy_saving ? "Saving..." : "Busy or network forgotten; try again");
 }
 
+/* Back to Wi-Fi, which shows the join: a password can drop the network's proxy (wifi_known_remember), which this page
+ * still has. */
 static void on_saved_pass_done(const char *pass) {
-    if (pass[0]) muse_settings_set_wifi(s_proxy_ssid, pass);
+    if (!pass[0]) return;
+    muse_settings_set_wifi(s_proxy_ssid, pass);
+    go_back();
 }
 
 static void on_saved_pass(lv_event_t *e) {
