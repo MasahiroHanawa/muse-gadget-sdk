@@ -78,6 +78,25 @@ bool wifi_mgr_get_connected_channel(uint8_t *channel);
 // than search for the network.
 bool wifi_mgr_has_cached_ap(const char *ssid, wifi_known_auth_t auth, int min_rssi);
 
+// The signal of the access point in use, in dBm; 0 when not connected.
+int wifi_mgr_rssi(void);
+// Logs the signal when it moved 5 dB or the access point changed: what a gadget
+// carried around was on, for the log it keeps (diagnostic_log.h). One caller.
+void wifi_mgr_log_signal(void);
+// Scans (seconds; the connection stays up) for an access point of the network
+// in use worth moving to (wifi_roam.h). True: it's the cached one now, so
+// app_wifi_join_saved() goes straight to it.
+bool wifi_mgr_find_nearer_ap(void);
+// The same during a call: looks (briefly, on the channels the network was last
+// heard on, every other time on all) and moves at once, keeping the address
+// and every connection over it: a gap of a fraction of a second, no new join.
+// WIFI_MOVE_DROPPED: the move failed, the link is down and reconnecting as
+// after any drop. One caller, blocks for seconds.
+typedef enum { WIFI_MOVE_NONE, WIFI_MOVE_DONE, WIFI_MOVE_DROPPED } wifi_move_t;
+wifi_move_t wifi_mgr_move_keeping_link(void);
+// The bench's: leaves and rejoins the access point in use the same way.
+wifi_move_t wifi_mgr_hop_in_place(void);
+
 void wifi_mgr_disconnect(void);
 
 bool wifi_mgr_is_connected(void);

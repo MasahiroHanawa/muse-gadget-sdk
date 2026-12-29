@@ -170,7 +170,7 @@ else()
 endif()
 
 if(CONFIG_MUSE_ENABLED)
-    list(APPEND GADGET_SRCS "muse_glue.c")
+    list(APPEND GADGET_SRCS "muse_glue.c" "walk_log.c")
 endif()
 
 # A product component can implement error_report.h in place of
@@ -363,6 +363,15 @@ if(CONFIG_HOMEHUB_FAST_GCM)
         "-Wl,--wrap=esp_aes_gcm_auth_decrypt"
         "-Wl,-u,__wrap_esp_aes_gcm_crypt_and_tag"
         "-Wl,-u,__wrap_esp_aes_gcm_auth_decrypt")
+endif()
+
+# wifi_mgr.c keeps the address through a move between access points (hop_to()):
+# the default handler's netif-down goes through it.
+if(CONFIG_MUSE_REALTIME_VOICE AND CONFIG_SOC_WIFI_SUPPORTED)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE "WIFI_MGR_HOP=1")
+    target_link_libraries(${COMPONENT_LIB} INTERFACE
+        "-Wl,--wrap=esp_netif_action_disconnected"
+        "-Wl,-u,__wrap_esp_netif_action_disconnected")
 endif()
 
 # error_report.c records the fault in retained RAM before ESP-IDF's panic

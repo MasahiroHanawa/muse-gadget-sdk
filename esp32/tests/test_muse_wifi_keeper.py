@@ -89,8 +89,9 @@ static jmp_buf tick_end;
 typedef struct {
     bool on, saved, connected, timer, nap, busy;
 } tick_t;
-static tick_t ticks[4];
+static tick_t ticks[8];
 static unsigned nticks, at;
+static bool quiet_ticks;   /* the later ticks are only time passing */
 
 static void xEventGroupWaitBits(int a, int b, int c, int d, int e) {
     (void)a; (void)b; (void)c; (void)d; (void)e;
@@ -169,6 +170,19 @@ static void app_wifi_set_credentials(const char *ssid, const char *pass, bool hi
 static bool app_wifi_forget(const char *ssid) { (void)ssid; forgets++; return true; }
 static bool wifi_mgr_cached_scan_has(const char *ssid) { (void)ssid; return false; }
 static void stack_monitor_poll(stack_monitor_t *s) { (void)s; }
+/* Moving to a nearer access point (roam_poll): the signal, what the scan finds, and whether a turn has the radio. */
+#include "wifi_roam.h"
+#include <stdatomic.h>
+static atomic_bool s_call_look, s_bench_hop;
+static int rssi_now, roam_scans, busy_after_scan, hops;
+typedef enum { WIFI_MOVE_NONE, WIFI_MOVE_DONE, WIFI_MOVE_DROPPED } wifi_move_t;
+__attribute__((unused)) static wifi_move_t wifi_mgr_move_keeping_link(void) { hops++; return WIFI_MOVE_DONE; }
+__attribute__((unused)) static wifi_move_t wifi_mgr_hop_in_place(void) { return WIFI_MOVE_DONE; }
+static bool nearer_ap, voice_busy;
+static bool muse_voice_wifi_busy(void) { return voice_busy; }
+static void wifi_mgr_log_signal(void) {}
+static int wifi_mgr_rssi(void) { return connected ? rssi_now : 0; }
+static bool wifi_mgr_find_nearer_ap(void) { roam_scans++; if (busy_after_scan) voice_busy = true; return nearer_ap; }
 static void apply_tick(void) {
     tick_t *t = &ticks[at];
     wifi_on = t->on; s_ssid[0] = t->saved ? 's' : '\0';
@@ -185,9 +199,9 @@ static void xTaskNotifyWait(int a, unsigned b, uint32_t *pending, int wait) {
     }
     if (++at == nticks) longjmp(tick_end, 1);
     apply_tick();
-    *pending = KEEP_WIFI;
+    *pending = quiet_ticks ? 0 : KEEP_WIFI;
 }
-''' + constants + function_source(glue, "static bool save_saved(") + function_source(glue, "static void save_proxy(") + function_source(glue, "static void keeper_task(") + r'''
+''' + constants + function_source(glue, "static bool save_saved(") + function_source(glue, "static void save_proxy(") + function_source(glue, "static void roam_poll(") + function_source(glue, "static void keeper_task(") + r'''
 static void run(void) {
     apply_tick();
     if (!setjmp(tick_end)) keeper_task(NULL);
@@ -291,6 +305,33 @@ int main(int argc, char **argv) {
         assert(creds_saves == 1 && forgets == 1 && !gate_held && !s_editing);
         break;
     }
+    case 15: // A weak link with a nearer access point: one scan, one move.
+    case 16: // The same during a turn or a call: no rejoin, one move that keeps the address.
+    case 17: // A turn that began while it scanned keeps the link it has.
+    case 18: // Nothing nearer: the link stays, and no scan every second.
+        for (int i = 0; i < 6; i++) ticks[i] = (tick_t){ .on = true, .saved = true, .connected = true };
+        nticks = 6; rssi_now = -84; nearer_ap = atoi(argv[1]) != 18;
+        voice_busy = atoi(argv[1]) == 16; busy_after_scan = atoi(argv[1]) == 17;
+        quiet_ticks = true; run();
+        assert(roam_scans == (atoi(argv[1]) == 16 ? 0 : 1));
+        assert(joins == (atoi(argv[1]) == 15 ? 1 : 0) && connected);
+        assert(atoi(argv[1]) == 17 || hops == (atoi(argv[1]) == 16 ? 1 : 0));
+        break;
+    case 19: // A call about to start on a weak link: looks and moves at once, though the call has the radio.
+    case 20: // The same with nothing nearer: the call goes on where it is.
+        for (int i = 0; i < 2; i++) ticks[i] = (tick_t){ .on = true, .saved = true, .connected = true };
+        nticks = 2; rssi_now = -86; nearer_ap = atoi(argv[1]) == 19; voice_busy = true;
+        atomic_store(&s_call_look, true);
+        quiet_ticks = true; run();
+        assert(roam_scans == 1 && joins == (atoi(argv[1]) == 19 ? 1 : 0) && !atomic_load(&s_call_look));
+        break;
+    case 21: // The link is good by the time the ask is read (a move just ended): no look, the call goes on.
+        for (int i = 0; i < 2; i++) ticks[i] = (tick_t){ .on = true, .saved = true, .connected = true };
+        nticks = 2; rssi_now = -66; nearer_ap = true; voice_busy = true;
+        atomic_store(&s_call_look, true);
+        quiet_ticks = true; run();
+        assert(roam_scans == 0 && joins == 0 && !atomic_load(&s_call_look));
+        break;
     default: return 2;
     }
     return 0;
@@ -300,7 +341,7 @@ int main(int argc, char **argv) {
         source.write_text(code)
         cls.binary = out / "keeper"
         command = [*shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall",
-                   "-Wextra", "-Werror", "-Wno-unused-parameter", "-I", str(out),
+                   "-Wextra", "-Werror", "-Wno-unused-parameter", "-I", str(out), "-I", str(ROOT / "main"),
                    str(source), "-o", str(cls.binary)]
         compiled = subprocess.run(command, capture_output=True, text=True)
         if compiled.returncode:
@@ -348,6 +389,11 @@ int main(int argc, char **argv) {
 
     def test_wifi_changes_from_before_a_reset_are_dropped(self):
         for case in (12, 13, 14):
+            with self.subTest(case=case):
+                self.run_case(case)
+
+    def test_a_weak_link_moves_to_a_nearer_access_point_between_turns(self):
+        for case in (15, 16, 17, 18, 19, 20, 21):
             with self.subTest(case=case):
                 self.run_case(case)
 

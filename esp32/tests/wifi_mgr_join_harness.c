@@ -273,7 +273,25 @@ static bool ap_takes(wifi_auth_mode_t ap, wifi_auth_mode_t floor, bool owe) {
     return ap_strength(ap) >= ap_strength(floor);
 }
 
+// ESP-IDF's default handlers: the interface goes down with the station (and
+// every connection over it), and an address is asked for only from there.
+static bool s_netif_up;
+static int s_netif_downs;
+void __real_esp_netif_action_disconnected(void *n, esp_event_base_t b, int32_t id, void *d) {
+    (void)n; (void)b; (void)id; (void)d;
+    s_netif_up = false;
+    s_netif_downs++;
+}
+#if WIFI_MGR_HOP
+void __wrap_esp_netif_action_disconnected(void *n, esp_event_base_t b, int32_t id, void *d);
+#endif
+static int s_refuse;   // this many associations fail first
 static void deliver_disconnect(int reason, const uint8_t *bssid) {
+#if WIFI_MGR_HOP
+    __wrap_esp_netif_action_disconnected(&s_netif, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
+#else
+    __real_esp_netif_action_disconnected(&s_netif, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, NULL);
+#endif
     wifi_event_sta_disconnected_t ev = { .reason = (uint8_t)reason, .rssi = -60 };
     if (bssid) memcpy(ev.bssid, bssid, 6);
     s_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_DISCONNECTED, &ev);
@@ -329,6 +347,11 @@ esp_err_t esp_wifi_connect(void) {
         deliver_disconnect(WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT, a->bssid);
         return ESP_OK;
     }
+    if (s_refuse > 0) {
+        s_refuse--;
+        deliver_disconnect(WIFI_REASON_AUTH_FAIL, a->bssid);
+        return ESP_OK;
+    }
     s_joined = best;
     // Associated (the driver names the network), then the address.
     wifi_event_sta_connected_t assoc = { .channel = a->channel, .authmode = a->auth };
@@ -337,6 +360,8 @@ esp_err_t esp_wifi_connect(void) {
     assoc.ssid_len = (uint8_t)n;
     memcpy(assoc.bssid, a->bssid, 6);
     s_handler(NULL, WIFI_EVENT, WIFI_EVENT_STA_CONNECTED, &assoc);
+    if (s_netif_up) return ESP_OK;   // the address it had
+    s_netif_up = true;
     ip_event_got_ip_t ip = {0};
     s_handler(NULL, IP_EVENT, IP_EVENT_STA_GOT_IP, &ip);
     return ESP_OK;
@@ -1548,6 +1573,62 @@ int main(int argc, char **argv) {
         s_timer->running = true;   // the stop lost behind the wait's restart
         CHECK(timer_due() && s_connect_calls == connects + 1 && wifi_mgr_is_connected());
         printf("PASS reconnect_during_join\n");
+    } else if (!strcmp(which, "nearer_ap")) {
+        // Carried away from the access point it joined, with another of the
+        // same network near: found while still connected, and the next join
+        // goes straight to it.
+        int far = add_ap("home", 1, -50, WIFI_AUTH_WPA2_PSK, "longpassword");
+        CHECK(!wifi_mgr_find_nearer_ap() && wifi_mgr_rssi() == 0);   // not connected
+        CHECK(join("home", "longpassword") && on(far));
+        CHECK(!wifi_mgr_find_nearer_ap());   // the only one there is
+        int near = add_ap("home", 2, -55, WIFI_AUTH_WPA2_PSK, "longpassword");
+        add_ap("cafe", 3, -30, WIFI_AUTH_WPA2_PSK, "other");      // stronger, not this network
+        add_ap("home", 4, -20, WIFI_AUTH_OPEN, NULL);             // an open lookalike, never moved to
+        CHECK(!wifi_mgr_find_nearer_ap());   // no stronger than the one in use
+        s_aps[far].rssi = -84;
+        CHECK(wifi_mgr_rssi() == -84);
+        CHECK(wifi_mgr_find_nearer_ap() && on(far));
+        CHECK(join("home", "longpassword") && on(near) && first_pinned(near));
+        s_aps[near].rssi = -80;
+        s_aps[far].rssi = -76;
+        CHECK(!wifi_mgr_find_nearer_ap());   // both weak and alike: stays
+        printf("PASS nearer_ap\n");
+#if WIFI_MGR_HOP
+    } else if (!strcmp(which, "hop")) {
+        // A move during a call: the interface never goes down, so what runs over it goes on.
+        int far = add_ap("home", 1, -50, WIFI_AUTH_WPA2_PSK, "longpassword");
+        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE);   // not connected
+        CHECK(join("home", "longpassword") && on(far));
+        int near = add_ap("home", 2, -55, WIFI_AUTH_WPA2_PSK, "longpassword");
+        s_aps[near].channel = 1;
+        s_aps[far].rssi = -84;
+        int downs = s_netif_downs;
+        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DONE && on(near));
+        CHECK(s_netif_downs == downs && wifi_mgr_is_connected());
+        CHECK(!s_timer || !s_timer->running);
+        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE && on(near));
+        CHECK(wifi_mgr_hop_in_place() == WIFI_MOVE_DONE && on(near) && s_netif_downs == downs);
+        // One refused attempt is made again.
+        s_aps[near].rssi = -84;
+        s_aps[far].rssi = -50;
+        s_refuse = 1;
+        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_NONE || on(far));   // (a look may be a full one)
+        if (!on(far)) CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DONE);
+        CHECK(on(far) && s_netif_downs == downs && wifi_mgr_is_connected());
+        // One that never works is a drop like any other: down, and the reconnect takes it back.
+        s_aps[far].rssi = -84;
+        s_aps[near].rssi = -50;
+        s_refuse = 3;
+        CHECK(wifi_mgr_move_keeping_link() == WIFI_MOVE_DROPPED);
+        CHECK(s_netif_downs == downs + 1 && !wifi_mgr_is_connected() && s_timer->running);
+        CHECK(timer_due() && wifi_mgr_is_connected() && s_netif_up);
+        // A real drop still takes the interface down.
+        downs = s_netif_downs;
+        s_joined = -1;
+        deliver_disconnect(200, s_aps[near].bssid);
+        CHECK(s_netif_downs == downs + 1 && !wifi_mgr_is_connected());
+        printf("PASS hop\n");
+#endif
     } else if (!strcmp(which, "connected")) {
         // The network the connection in use is on, and since when.
         int home = add_ap("home", 1, -50, WIFI_AUTH_WPA2_PSK, "longpassword");

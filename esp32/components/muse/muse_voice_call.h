@@ -64,6 +64,13 @@ typedef enum {
 
 /* Set up, on Wi-Fi and with the session started: a tap can start a call. */
 bool muse_voice_call_ready(void);
+
+/* What may hold a start back while the link settles (main/muse_glue.c: a weak Wi-Fi link first looks for a nearer
+ * access point, since nothing moves once the call is up). wait(true) as the start is taken, then wait(false) every
+ * poll until it says false: the call is placed then, or after MUSE_VOICE_CALL_SETTLE_US whatever it says. Runs on
+ * the session task, never blocks. Set before the first call; unset, calls are placed at once. */
+#define MUSE_VOICE_CALL_SETTLE_US (12 * 1000000LL)
+void muse_voice_call_set_settle(bool (*wait)(bool begin));
 /* Starts a call (a new one each time); MUSE_VOICE_CALL_EV_ENDED always follows. */
 void muse_voice_call_start(void);
 /* Starts a push-to-talk call, held (the press that starts it is the first

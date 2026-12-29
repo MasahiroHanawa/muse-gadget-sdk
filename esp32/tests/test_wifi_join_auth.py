@@ -59,6 +59,7 @@ class WifiJoinAuthTest(unittest.TestCase):
              "-pthread", *sanitizer_flags(),
              # ESP-IDF's default: stations join OWE networks.
              "-DCONFIG_ESP_WIFI_ENABLE_WPA3_OWE_STA=1",
+             "-DWIFI_MGR_HOP=1",   # as builds with live calls
              # The fakes first: they stand in for ESP-IDF's headers of the same names.
              "-I", str(ROOT / "tests" / "wifi_mgr_fakes"),
              "-I", str(ROOT / "main"),
@@ -77,6 +78,12 @@ class WifiJoinAuthTest(unittest.TestCase):
 
     def test_a_password_asks_for_wpa2_or_better(self) -> None:
         self.run_case("floor")
+
+    def test_a_nearer_access_point_is_found_while_connected(self) -> None:
+        self.run_case("nearer_ap")
+
+    def test_a_move_during_a_call_keeps_the_address(self) -> None:
+        self.run_case("hop")
 
     def test_a_short_password_never_joins_an_open_lookalike(self) -> None:
         self.run_case("no_open_lookalike")

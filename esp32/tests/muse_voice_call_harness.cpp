@@ -1172,6 +1172,38 @@ static void hang_up_while_connecting(void)
     assert(s_ops.empty() && !muse_voice_call_busy());
 }
 
+static int s_settle_left, s_settle_begins;
+static bool settle_fake(bool begin)
+{
+    s_settle_begins += begin;
+    return s_settle_left-- > 0;
+}
+
+static void settle_gate(void)
+{
+    /* A start waits for the link to settle, asked once for each; a hang-up meanwhile places no call. */
+    muse_voice_call_set_settle(settle_fake);
+    s_settle_left = 2;
+    muse_voice_call_start();
+    for (int i = 0; i < 2; i++) {
+        poll();
+        assert(media_id() == 0 && muse_voice_call_busy());
+    }
+    muse_voice_call_end();
+    poll();
+    expect_event(MUSE_VOICE_CALL_EV_ENDED);
+    assert(s_ops.empty() && !muse_voice_call_busy() && s_settle_begins == 1);
+    s_settle_left = 2;
+    muse_voice_call_start();
+    poll();
+    poll();
+    assert(media_id() == 0);
+    poll();
+    assert(media_id() != 0 && s_settle_begins == 2);
+    muse_voice_call_set_settle(nullptr);
+    print_ops("settle_gate");
+}
+
 static void register_gate(void)
 {
     /* The device registers on the call's connection before the call is placed, and the call waits for the answer. */
@@ -4636,7 +4668,7 @@ int main(int argc, char **argv)
                                     ptt_stop_paced_eof_ack, ptt_stop_paced_output_only, ptt_stop_no_progress_deadline,
                                     ptt_stop_paced_interrupts, hands_free_working,
                                     hands_free_interrupted_settle, hands_free_early_media_and_keep_cap, long_call_captions, hands_free_playout, caption_waits_for_speaker,
-                                    caption_not_utf8, hang_up_while_connecting, saved_lifecycle, quit_open_call,
+                                    caption_not_utf8, hang_up_while_connecting, settle_gate, saved_lifecycle, quit_open_call,
                                     quit_unanswered, quit_idle, saved_crash, saved_restart, saved_restart_bounded,
                                     saved_nothing, device_barge_in,
                                     device_barge_in_resync, device_barge_in_late_done, quit_pending_start,

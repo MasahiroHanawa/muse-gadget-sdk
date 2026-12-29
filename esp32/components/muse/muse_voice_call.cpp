@@ -224,6 +224,9 @@ static std::atomic<uint32_t> s_idle_at{1};
 static uint32_t s_in_read;           /* bytes taken from s_in */
 static uint32_t s_in_from;           /* the call's audio starts at this byte */
 static uint32_t s_taken_gen;         /* the newest start the session took */
+static bool (*s_settle)(bool begin); /* muse_voice_call_set_settle */
+static uint32_t s_settle_gen;        /* the start it was asked for */
+static int64_t s_settle_until;       /* 0: settled */
 static bool s_ptt;                   /* the newest call (started or waiting) is push-to-talk */
 static bool s_talk;                  /* held, as the session last heard */
 static uint32_t s_press;             /* the press the session last processed */
@@ -1687,6 +1690,23 @@ static void take_commands(int64_t now)
     }
 }
 
+/* The pending start still waits for the link to settle. */
+static bool settling(int64_t now)
+{
+    if (!s_settle) {
+        return false;
+    }
+    bool begin = s_settle_gen != s_pending_gen;
+    if (begin) {
+        s_settle_gen = s_pending_gen;
+        s_settle_until = now + MUSE_VOICE_CALL_SETTLE_US;
+    }
+    if (s_settle_until && (now >= s_settle_until || !s_settle(begin))) {
+        s_settle_until = 0;
+    }
+    return s_settle_until != 0;
+}
+
 static bool poll_once(void)
 {
     int64_t now = now_us();
@@ -1715,6 +1735,10 @@ static bool poll_once(void)
     }
     cleanup_poll(now);
     if (s_pending_gen && s_call.state == MUSE_VC_IDLE) {
+        if (settling(now)) {
+            publish();
+            return pump_mic(now_us());
+        }
         /* An earlier call still pending cleanup gets one try first: its
          * end-call names its own id, so it can't end the new one. */
         if (s_cleanup.active && s_gate_done != s_pending_gen) {
@@ -1961,6 +1985,11 @@ extern "C" bool muse_voice_call_quit(int wait_ms)
         vTaskDelay(pdMS_TO_TICKS(step));
         waited += step;
     }
+}
+
+extern "C" void muse_voice_call_set_settle(bool (*wait)(bool begin))
+{
+    s_settle = wait;
 }
 
 extern "C" bool muse_voice_call_ready(void)
