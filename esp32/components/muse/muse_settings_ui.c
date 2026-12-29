@@ -78,6 +78,7 @@
 #include "muse_vol_show.h"
 #include "muse_voice.h"
 #include "muse_wakeword_glue.h"
+#include "muse_lan_audio.h"
 #include "muse_wifi.h"
 #include "muse_wifi_portal.h"
 #include "network_proxy.h"
@@ -244,7 +245,9 @@ typedef void (*text_done_cb_t)(const char *text);
 static int s_text_scale = 466;
 static lv_obj_t *s_tile;
 static lv_obj_t *s_current;
-static lv_obj_t *s_proxy;
+static lv_obj_t *s_proxy;   /* a saved network's Edit page */
+static lv_obj_t *s_forget_lbl;
+static int64_t s_forget_armed_us;   /* its first tap; 0: none */
 #if CONFIG_MUSE_WIFI_PORTAL
 static lv_obj_t *s_portal, *s_phone_list;
 static muse_portal_state_t s_phone_state;
@@ -324,8 +327,6 @@ static muse_wifi_ap_t s_aps[MAX_APS];
 static muse_wifi_saved_t s_saved[MUSE_WIFI_SAVED_MAX];
 static lv_obj_t *s_saved_vals[MUSE_WIFI_SAVED_MAX];
 static int s_saved_n = -1;   /* as listed; -1 before the first fill */
-static int s_forget_armed = -1;
-static int64_t s_forget_armed_us;
 static char s_join_ssid[MUSE_SSID_MAX + 1];
 
 /* Muse page. */
@@ -349,6 +350,12 @@ static bool s_vol_live, s_gain_live;   /* a drag set it live and hasn't ended (s
 static lv_obj_t *s_text_val, *s_text_sl;
 #if CONFIG_MUSE_WAKEWORD_ENABLE
 static lv_obj_t *s_wake_sw;
+#endif
+
+#if CONFIG_MUSE_LAN_AUDIO
+/* Earphones page (Sound > Earphones, muse_lan_audio.h). */
+static lv_obj_t *s_ear, *s_ear_val, *s_ear_sw, *s_ear_status, *s_ear_qr, *s_ear_new;
+static char s_ear_shown[MUSE_LAN_AUDIO_URL_MAX];   /* the address the QR code holds */
 #endif
 
 /* Sleep page. */
@@ -1024,6 +1031,9 @@ static void drop(lv_obj_t *p)
     lv_obj_t **const pages[] = { &s_wifi, &s_muse, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
                                  &s_talk, &s_chatp, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
+#if CONFIG_MUSE_LAN_AUDIO
+                                 &s_ear,
+#endif
 #if CONFIG_MUSE_WIFI_PORTAL
                                  &s_portal,
 #endif
@@ -1057,6 +1067,9 @@ static void drop_all_but(lv_obj_t *keep)
     lv_obj_t **const pages[] = { &s_wifi, &s_muse, &s_ble, &s_sound, &s_sleep, &s_battery, &s_power, &s_text,
                                  &s_talk, &s_chatp, &s_aboutp, &s_dev, &s_tests, &s_vib, &s_passp, &s_pass_lockp,
                                  &s_facep, &s_proxy,
+#if CONFIG_MUSE_LAN_AUDIO
+                                 &s_ear,
+#endif
 #if CONFIG_MUSE_WIFI_PORTAL
                                  &s_portal,
 #endif
@@ -1617,12 +1630,25 @@ static bool is_saved(const char *ssid)
     return false;
 }
 
-/* A saved network asks again too, in case its password changed. */
+/* Joins a saved network with its saved password: an empty one keeps it
+ * (app_wifi_set_credentials). The one in use stays as it is. */
+static void join_saved(const char *ssid)
+{
+    muse_wifi_status_t w;
+    muse_wifi_status(&w);
+    if (w.state != MUSE_WIFI_CONNECTED || strcmp(w.ssid, ssid)) {
+        muse_settings_set_wifi(ssid, "");
+    }
+}
+
+/* A saved network's new password goes in its Edit page. */
 static void on_wifi_ap(lv_event_t *e)
 {
     const muse_wifi_ap_t *ap = &s_aps[(int)(intptr_t)lv_event_get_user_data(e)];
     strlcpy(s_join_ssid, ap->ssid, sizeof(s_join_ssid));
-    if (ap->secure) {
+    if (is_saved(s_join_ssid)) {
+        join_saved(s_join_ssid);
+    } else if (ap->secure) {
         open_text(ap->ssid, "", true, MUSE_PASS_MAX, "Password", on_wifi_pass, s_wifi);
     } else {
         muse_settings_set_wifi(s_join_ssid, "");
@@ -1644,18 +1670,9 @@ static void on_wifi_other(lv_event_t *e)
     open_text("Other network", "", false, MUSE_SSID_MAX, "Network name", on_other_ssid, s_wifi);
 }
 
-/* Two taps within a few seconds forget a saved network. */
 static void on_wifi_saved(lv_event_t *e)
 {
-    int i = (int)(intptr_t)lv_event_get_user_data(e);
-    int64_t now = esp_timer_get_time();
-    if (s_forget_armed == i && now - s_forget_armed_us < 4000000) {
-        muse_wifi_forget(s_saved[i].ssid);
-        s_forget_armed = -1;
-        return;
-    }
-    s_forget_armed = i;
-    s_forget_armed_us = now;
+    join_saved(s_saved[(int)(intptr_t)lv_event_get_user_data(e)].ssid);
 }
 
 static bool same_saved(const muse_wifi_saved_t *a, int n)
@@ -1709,14 +1726,39 @@ static void on_proxy_save(lv_event_t *e) {
     set_text(s_proxy_status, s_proxy_saving ? "Saving..." : "Busy or network forgotten; try again");
 }
 
+static void on_saved_pass_done(const char *pass) {
+    if (pass[0]) muse_settings_set_wifi(s_proxy_ssid, pass);
+}
+
+static void on_saved_pass(lv_event_t *e) {
+    (void)e;
+    open_text(s_proxy_ssid, "", true, MUSE_PASS_MAX, "New password", on_saved_pass_done, s_proxy);
+}
+
+/* Two taps within a few seconds forget the network. */
+static void on_saved_forget(lv_event_t *e) {
+    (void)e;
+    int64_t now = esp_timer_get_time();
+    if (s_forget_armed_us && now - s_forget_armed_us < 4000000) {
+        muse_wifi_forget(s_proxy_ssid);
+        go_back();
+        return;
+    }
+    s_forget_armed_us = now;
+}
+
+/* A saved network's Edit page: its password, forgetting it, and its proxy. */
 static void on_wifi_proxy(lv_event_t *e) {
     int i = (int)(intptr_t)lv_event_get_user_data(e);
     strlcpy(s_proxy_ssid, s_saved[i].ssid, sizeof(s_proxy_ssid));
     muse_link_wifi_proxy_get(s_proxy_ssid, &s_proxy_edit);
     s_proxy_saving = false;
     lv_obj_t *list;
-    s_proxy = page(s_tile, "PROXY", true, &list);
+    s_proxy = page(s_tile, "Network", true, &list);
     note(list, s_proxy_ssid);
+    button(list, "Change password", COLOR_ACCENT, on_saved_pass, NULL);
+    s_forget_armed_us = 0;
+    button(list, "Forget network", COLOR_DANGER, on_saved_forget, &s_forget_lbl);
     row(list, NULL, "Configure Proxy", &s_proxy_mode, on_proxy_mode, NULL);
     row(list, NULL, "Server", &s_proxy_host, on_proxy_field, (void *)0);
     row(list, NULL, "Port", &s_proxy_port, on_proxy_field, (void *)1);
@@ -1728,6 +1770,8 @@ static void on_wifi_proxy(lv_event_t *e) {
 }
 
 static void tick_proxy(void) {
+    bool armed = s_forget_armed_us && esp_timer_get_time() - s_forget_armed_us < 4000000;
+    set_text(s_forget_lbl, armed ? "Tap again to forget" : "Forget network");
     const char *mode = s_proxy_edit.type == NETWORK_PROXY_OFF ? "Off"
         : s_proxy_edit.type == NETWORK_PROXY_HTTP ? "Manual: HTTP CONNECT"
         : s_proxy_edit.type == NETWORK_PROXY_SOCKS5 ? "Manual: SOCKS5" : "Invalid; select mode";
@@ -1758,7 +1802,6 @@ static void rebuild_saved_list(void)
     }
     memcpy(s_saved, saved, n * sizeof(saved[0]));
     s_saved_n = n;
-    s_forget_armed = -1;
     s_shown_scan_gen = UINT32_MAX;   /* re-mark the saved ones in the scan list */
     lv_obj_clean(s_wifi_saved);
     if (n) {
@@ -1766,22 +1809,16 @@ static void rebuild_saved_list(void)
     }
     for (int i = 0; i < n; i++) {
         row(s_wifi_saved, LV_SYMBOL_WIFI, saved[i].ssid, &s_saved_vals[i], on_wifi_saved, (void *)(intptr_t)i);
-        row(s_wifi_saved, NULL, "Configure Proxy", NULL, on_wifi_proxy, (void *)(intptr_t)i);
+        row(s_wifi_saved, NULL, "Edit", NULL, on_wifi_proxy, (void *)(intptr_t)i);
     }
 }
 
 static void tick_saved_list(const muse_wifi_status_t *w)
 {
-    if (s_forget_armed >= 0 && esp_timer_get_time() - s_forget_armed_us >= 4000000) {
-        s_forget_armed = -1;
-    }
     for (int i = 0; i < s_saved_n; i++) {
         const char *text = "";
         uint32_t color = COLOR_DIM;
-        if (i == s_forget_armed) {
-            text = "Tap to forget";
-            color = COLOR_DANGER;
-        } else if (w->state == MUSE_WIFI_CONNECTED && !strcmp(w->ssid, s_saved[i].ssid)) {
+        if (w->state == MUSE_WIFI_CONNECTED && !strcmp(w->ssid, s_saved[i].ssid)) {
             text = "Connected";
             color = COLOR_OK;
         } else if (s_saved[i].hidden) {
@@ -1844,7 +1881,6 @@ static void build_wifi_page(lv_obj_t *tile)
     s_wifi = page(tile, "Wi-Fi", true, &list);
     s_shown_scan_gen = UINT32_MAX;   /* the lists start empty */
     s_saved_n = -1;
-    s_forget_armed = -1;
     s_wifi_sw = switch_row(list, "Wi-Fi", muse_settings_wifi_on(), on_wifi_sw);
     s_wifi_status = note(list, "");
 #if CONFIG_MUSE_WIFI_PORTAL
@@ -1864,7 +1900,7 @@ static void build_wifi_page(lv_obj_t *tile)
         snprintf(buf, sizeof(buf), "%02X:%02X:%02X:%02X:%02X:%02X", m[0], m[1], m[2], m[3], m[4], m[5]);
         lv_label_set_text(mac, buf);
     }
-    note(list, "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one twice to forget it.");
+    note(list, "Muse remembers up to 8 networks and joins the strongest one in range. Tap a saved one to join it now; Edit changes its password or forgets it.");
 }
 
 static void tick_wifi(void)
@@ -2235,6 +2271,68 @@ static void text_size_row(lv_obj_t *list)
     set_text(s_text_val, TEXT_SIZE_NAMES[muse_settings_text_size()]);
 }
 
+static void build_sound_page(lv_obj_t *tile);
+static const page_t SOUND = { &s_sound, build_sound_page, NULL };
+
+#if CONFIG_MUSE_LAN_AUDIO
+static void build_ear_page(lv_obj_t *tile);
+static const page_t EAR = { &s_ear, build_ear_page, &SOUND };
+
+static void on_ear_sw(lv_event_t *e)
+{
+    muse_lan_audio_set_on(lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED));
+}
+
+static void on_ear_new(lv_event_t *e)
+{
+    (void)e;
+    muse_lan_audio_new_link();
+}
+
+static void build_ear_page(lv_obj_t *tile)
+{
+    lv_obj_t *list;
+    s_ear = page(tile, "Earphones", true, &list);
+    s_ear_sw = switch_row(list, "Play on phone", muse_lan_audio_on(), on_ear_sw);
+    s_ear_status = note(list, "");
+    s_ear_qr = lv_qrcode_create(list);
+    lv_qrcode_set_size(s_ear_qr, 240);
+    lv_qrcode_set_quiet_zone(s_ear_qr, true);
+    lv_qrcode_set_dark_color(s_ear_qr, lv_color_black());
+    lv_qrcode_set_light_color(s_ear_qr, lv_color_white());
+    lv_obj_add_flag(s_ear_qr, LV_OBJ_FLAG_HIDDEN);
+    s_ear_shown[0] = '\0';
+    s_ear_new = button(list, "New link", COLOR_ACCENT, on_ear_new, NULL);
+    note(list, "Anyone on this Wi-Fi with the link can listen. New link turns the old one off.");
+}
+
+static void tick_ear(void)
+{
+    bool on = muse_lan_audio_on();   /* also turned by the console */
+    if (on != lv_obj_has_state(s_ear_sw, LV_STATE_CHECKED)) {
+        lv_obj_set_state(s_ear_sw, LV_STATE_CHECKED, on);
+    }
+    char url[MUSE_LAN_AUDIO_URL_MAX] = "";
+    bool ready = on && muse_lan_audio_url(url, sizeof(url));
+    if (!ready) {
+        url[0] = '\0';
+    }
+    if (strcmp(url, s_ear_shown)) {
+        ready = ready && lv_qrcode_update(s_ear_qr, url, strlen(url)) == LV_RESULT_OK;
+        lv_obj_set_flag(s_ear_qr, LV_OBJ_FLAG_HIDDEN, !ready);
+        strlcpy(s_ear_shown, url, sizeof(s_ear_shown));
+    }
+    lv_obj_set_flag(s_ear_new, LV_OBJ_FLAG_HIDDEN, !on);
+    const char *say = !on ? "Hear Muse on earphones connected to your phone."
+                    : !url[0] ? "Waiting for Wi-Fi..."
+                    : muse_lan_audio_listening() ? "Playing on your phone. The speaker here is silent."
+                    : "Scan with a phone on the same Wi-Fi, or the phone sharing its own, then tap the button on the page.";
+    if (strcmp(lv_label_get_text(s_ear_status), say)) {
+        lv_label_set_text(s_ear_status, say);
+    }
+}
+#endif
+
 static void build_sound_page(lv_obj_t *tile)
 {
     lv_obj_t *list;
@@ -2272,6 +2370,11 @@ static void build_sound_page(lv_obj_t *tile)
                         !muse_vol_muted(muse_settings_speaker_on(), muse_settings_volume()));
         s_vol_sl = slider(list, "Volume", 0, 100, muse_settings_volume(), &s_vol_val, on_volume);
     }
+#if CONFIG_MUSE_LAN_AUDIO
+    if (muse_board->audio_init) {
+        row(list, NULL, "Earphones", &s_ear_val, on_nav, (void *)&EAR);
+    }
+#endif
     s_gain_sl = slider(list, "Mic gain", 0, MUSE_MIC_GAIN_MAX / 3, muse_settings_mic_gain() / 3, &s_gain_val, on_gain);
 
     lv_obj_t *meter = lv_obj_create(list);
@@ -2319,6 +2422,14 @@ static void tick_sound(void)
     bool wake_on = muse_wakeword_enabled();   /* also toggled by the menu, serial, wakeword.disable */
     if (s_wake_sw && wake_on != lv_obj_has_state(s_wake_sw, LV_STATE_CHECKED)) {
         lv_obj_set_state(s_wake_sw, LV_STATE_CHECKED, wake_on);
+    }
+#endif
+#if CONFIG_MUSE_LAN_AUDIO
+    if (s_ear_val) {
+        const char *v = muse_lan_audio_on() ? "On" : "Off";
+        if (strcmp(lv_label_get_text(s_ear_val), v)) {
+            lv_label_set_text(s_ear_val, v);
+        }
     }
 #endif
     if (s_spk_mute) {   /* muted for as long as it lasts */
@@ -4079,7 +4190,6 @@ static void on_about_fw(lv_event_t *e)
 static const page_t WIFI = { &s_wifi, build_wifi_page, NULL };
 static const page_t MUSE = { &s_muse, build_muse_page, NULL };
 static const page_t BLE = { &s_ble, build_ble_page, NULL };
-static const page_t SOUND = { &s_sound, build_sound_page, NULL };
 static const page_t SLEEP = { &s_sleep, build_sleep_page, NULL };
 static const page_t FACE = { &s_facep, build_face_page, NULL };
 static const page_t BATTERY = { &s_battery, build_battery_page, NULL };
@@ -4355,6 +4465,9 @@ static const char *const BENCH_PAGES[][2] = {
     { "bluetooth", "bluetooth" }, { "sound", "sound" },    { "sleep", "display" }, { "display", "display" },
     { "battery", "battery" },  { "talk", "talk" },         { "about", "about" }, { "developer", "developer" },
     { "passcode", "passcode" }, { "watchface", "watchface" }, { "tests", "tests" }, { "vibration", "vibration" },
+#if CONFIG_MUSE_LAN_AUDIO
+    { "earphones", "earphones" },
+#endif
 #if CONFIG_MUSE_UI_THEME
     { "appearance", "appearance" },
 #endif
@@ -4460,6 +4573,10 @@ void muse_settings_ui_tick(bool visible)
         tick_ble();
     } else if (s_current == s_sound) {
         tick_sound();
+#if CONFIG_MUSE_LAN_AUDIO
+    } else if (s_current == s_ear) {
+        tick_ear();
+#endif
     } else if (s_current == s_sleep) {
         tick_sleep();
     } else if (s_current == s_facep) {
@@ -4521,6 +4638,13 @@ void muse_settings_ui_open(const char *name)
             return;
         }
     }
+#if CONFIG_MUSE_LAN_AUDIO
+    if (!strcmp(name, "earphones") && muse_board->audio_init) {
+        open_page(&SOUND);
+        open_page(&EAR);   /* back goes to Sound */
+        return;
+    }
+#endif
     if (!strcmp(name, "passcode_lock") && muse_passcode_supported() && muse_passcode_on()) {
         open_page(&PASS);
         open_page(&PASS_LOCK);   /* back goes to Passcode */
@@ -4681,6 +4805,9 @@ const char *muse_settings_ui_page_name(void)
         { s_text, "text" }, { s_talk, "talk" }, { s_aboutp, "about" }, { s_dev, "developer" },
         { s_tests, "tests" }, { s_vib, "vibration" }, { s_passp, "passcode" }, { s_pass_lockp, "passcode_lock" },
         { s_facep, "watchface" }, { s_proxy, "proxy" },
+#if CONFIG_MUSE_LAN_AUDIO
+        { s_ear, "earphones" },
+#endif
 #if CONFIG_MUSE_UI_THEME
         { s_appearance, "appearance" },
 #endif

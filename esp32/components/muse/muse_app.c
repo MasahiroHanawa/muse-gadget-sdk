@@ -37,6 +37,7 @@
 #include "muse_ble.h"
 #include "muse_chat.h"
 #include "muse_input.h"
+#include "muse_lan_audio.h"
 #include "muse_passcode.h"
 #include "muse_settings.h"
 #include "muse_state.h"
@@ -193,6 +194,7 @@ void muse_app_run(const muse_board_t *board)
 
     muse_f2_boot();   /* the F2 flash check, when armed (muse_f2.h) */
     muse_chat_start();
+    muse_lan_audio_init();   /* Muse's voice to a browser, if left on */
     /* Home Link owns the radios; these just hand it the saved settings. */
     muse_wifi_apply();
     muse_ble_apply();

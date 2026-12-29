@@ -25,7 +25,8 @@ dependencies:
     version: "==2.5.2"
     rules:
       - if: "$CONFIG{MUSE_VOICE_AEC_SR} == \"y\""
-  # Video over Wi-Fi announces itself with it (muse_video_wifi.c).
+  # Video over Wi-Fi announces itself with it (muse_video_wifi.c), and the
+  # earphones page takes its name from it (muse_lan_audio.c).
   espressif/mdns:
     version: "^1.8"
     rules:

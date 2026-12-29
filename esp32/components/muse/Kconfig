@@ -1001,15 +1001,18 @@ menu "Muse"
 
     config MUSE_LAN_AUDIO
         bool "Muse's voice to a browser on the same network (experimental)"
-        depends on MUSE_VOICE_SESSION && SPIRAM && MUSE_ENABLED
+        depends on MUSE_VOICE_SESSION && SPIRAM_XIP_FROM_PSRAM && MUSE_ENABLED && !MUSE_UI_FREEINK && !MUSE_VIDEO_WIFI
+        select LV_USE_QRCODE
         default n
         help
-            For listening on earphones: the USB console's lan.audio=1 starts
-            a small HTTP server on port 7780 and prints an address with a
-            random key. A browser that opens it plays what the speaker would,
-            and the speaker stays silent meanwhile (lan.audio=both keeps it
-            on). The sound goes over the local network unencrypted, to
-            whoever has the address. Off at every boot.
+            For listening on earphones: Settings > Sound > Earphones starts
+            a small HTTP server on port 7780 and shows a QR code of its
+            address, which holds a random key. A browser that opens it plays
+            what the speaker would, and the speaker stays silent meanwhile.
+            The page moves itself to http://muse-XXXXXX.local (mDNS), which
+            stays the same on every network, where the phone can reach it.
+            The sound goes over the local network unencrypted, to whoever
+            has the address. Off until turned on, then kept across restarts.
 
     config MUSE_VOICE_NOTE_TOGGLE
         bool "Press once to record a voice note, press again to send"
@@ -1244,7 +1247,7 @@ endif
     # (a bool whose dependencies are unmet isn't written to sdkconfig).
     config MUSE_VIDEO_MDNS
         string
-        default "y" if MUSE_VIDEO_WIFI
+        default "y" if MUSE_VIDEO_WIFI || MUSE_LAN_AUDIO
         default "n"
 
     config MUSE_VIDEO_WIFI_PORT

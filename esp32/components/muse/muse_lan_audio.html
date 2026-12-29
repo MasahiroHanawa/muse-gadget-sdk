@@ -4,8 +4,8 @@
 button{font:inherit;width:100%;padding:1em;border:0;border-radius:1em;background:#b9f;color:#111}
 label{display:block;margin:1.2em 0}input[type=range]{width:100%}pre{font:14px ui-monospace,monospace;line-height:1.6}</style>
 <h1>Muse</h1><button id="go">聞く</button>
-<label>ためる量 <b id="tv"></b> ms<input id="t" type="range" min="60" max="600" step="20" value="200"></label>
-<label><input id="bg" type="checkbox"> 画面を消しても鳴らす（実験）</label><pre id="o">停止中</pre>
+<label>ためる量 <b id="tv"></b> ms<input id="t" type="range" min="60" max="600" step="20" value="60"></label>
+<label><input id="bg" type="checkbox" checked> 画面を消しても鳴らす</label><pre id="o">停止中</pre>
 <script>
 const $=i=>document.getElementById(i),RATE=16000;
 let ctx,out,next=0,live=[],gaps=0,skips=0,lost=0,base=null,late=0,last=0,state='停止中',stop=null;
@@ -26,23 +26,34 @@ function packet(v){
  if(type===1)flush();
  if(type===0){const p=new Int16Array(n);for(let i=0;i<n;i++)p[i]=v.getInt16(12+2*i,true);play(ms,p)}}
 async function run(){
- stop=new AbortController();
- while(stop){try{
-  state='接続中';const r=await fetch(location.pathname+'/s',{signal:stop.signal,cache:'no-store'});
+ stop={abort(){this.now&&this.now.abort()}};
+ while(stop){const c=stop.now=new AbortController();
+ // The gadget sends something every second: 5 s of nothing (it changed networks, say) starts again.
+ let dog;const pet=()=>{clearTimeout(dog);dog=setTimeout(()=>c.abort(),5000)};pet();
+ try{
+  state='接続中';const r=await fetch(location.pathname+'/s',{signal:c.signal,cache:'no-store'});
   if(!r.ok)throw 0;state='つながっています';base=null;last=0;
   const rd=r.body.getReader();let buf=new Uint8Array(0);
-  for(;;){const{done,value}=await rd.read();if(done)break;
+  for(;;){const{done,value}=await rd.read();if(done)break;pet();
    const j=new Uint8Array(buf.length+value.length);j.set(buf);j.set(value,buf.length);let at=0;
    while(j.length-at>=12){const v=new DataView(j.buffer,at),len=12+2*v.getUint16(8,true);
     if(j.length-at<len)break;packet(v);at+=len}
    buf=j.slice(at)}
  }catch(e){}
+ clearTimeout(dog);
  if(stop){state='切れました。つなぎ直します';await new Promise(r=>setTimeout(r,1000))}}}
 $('go').onclick=async()=>{
  if(stop){stop.abort();stop=null;flush();ctx.close();state='停止中';$('go').textContent='聞く';return}
  ctx=new AudioContext({sampleRate:RATE});gaps=skips=0;out=ctx.destination;
  if($('bg').checked){const m=ctx.createMediaStreamDestination(),a=new Audio();a.srcObject=m.stream;out=m;a.play()}
  ctx.resume();$('go').textContent='止める';run()};
+// Opened by its address: move to its name, the same on every network, where the phone can reach it.
+(async()=>{try{
+ const get=(u,ms)=>{const c=new AbortController();setTimeout(()=>c.abort(),ms);return fetch(u,{signal:c.signal,cache:'no-store'})};
+ const h=await(await get(location.pathname+'/h',4000)).text();
+ if(!h||h===location.hostname)return;
+ const u='http://'+h+':'+location.port+location.pathname;
+ if((await get(u+'/h',4000)).ok&&!stop)location.replace(u)}catch(e){}})();
 setInterval(()=>{const q=ctx&&next?Math.max(0,next-ctx.currentTime)*1000:0;
  $('o').textContent=state+'\n途切れ      '+gaps+' 回\n飛ばし      '+skips+'\n本体側の欠け '+lost+
  '\nたまり      '+q.toFixed(0)+' ms\n到着の遅れ  '+late.toFixed(0)+' ms（この1秒の最大）';late=0},1000);

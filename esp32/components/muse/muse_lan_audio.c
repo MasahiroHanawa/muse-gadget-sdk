@@ -23,6 +23,7 @@
 
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -30,6 +31,8 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/sockets.h"
+#include "mdns.h"
+#include "nvs.h"
 
 #include "secure_random.h"
 
@@ -41,6 +44,8 @@ static const char *TAG = "muse_lan_audio";
 #define REQUEST_MS 150             /* a connection has this long to ask, or it's closed */
 #define KEEPALIVE_US 1000000
 #define STATS_US 5000000
+#define KEY_CHARS 32
+#define NVS_NS "lan_audio"         /* an owner change erases it (muse_owner_keys.h keeps none of it) */
 
 enum { PKT_PCM, PKT_FLUSH, PKT_KEEPALIVE };
 
@@ -64,8 +69,8 @@ static unsigned s_head, s_count;   /* under s_lock */
 static uint16_t s_dropped;
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
-static atomic_bool s_on, s_both, s_listening;
-static char s_key[33];
+static atomic_bool s_on, s_both, s_listening, s_new_key;
+static char s_key[KEY_CHARS + 1];   /* written by the server task alone, under s_lock */
 
 extern const char muse_lan_audio_page_start[] asm("_binary_muse_lan_audio_html_start");
 extern const char muse_lan_audio_page_end[] asm("_binary_muse_lan_audio_html_end");
@@ -143,6 +148,75 @@ static bool send_all(int sock, const void *data, size_t len)
     return true;
 }
 
+/* A key of its own, or the one kept. False with the radio off, when
+ * secure_random() refuses: asked again. */
+static bool have_key(void)
+{
+    bool fresh = atomic_load(&s_new_key);
+    if (s_key[0] && !fresh) {
+        return true;
+    }
+    uint8_t raw[KEY_CHARS / 2];
+    if (!secure_random(raw, sizeof(raw))) {
+        return false;
+    }
+    char key[KEY_CHARS + 1];
+    for (size_t i = 0; i < sizeof(raw); i++) {
+        snprintf(key + 2 * i, 3, "%02x", raw[i]);
+    }
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NS, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, "key", key);
+        err = err == ESP_OK ? nvs_commit(h) : err;
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "the new link isn't saved: %s", esp_err_to_name(err));
+    }
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    memcpy(s_key, key, sizeof(key));
+    xSemaphoreGive(s_lock);
+    atomic_store(&s_new_key, false);
+    return true;
+}
+
+/* The gadget's name on whatever network it's on, up while the server is: its
+ * address changes with the network (a phone's hotspot), the name doesn't. */
+static char s_host[24];
+
+static void name_up(void)
+{
+    if (s_host[0]) {
+        return;
+    }
+    esp_err_t err = mdns_init();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "no .local name: %s", esp_err_to_name(err));   /* the address still works */
+        return;
+    }
+    uint8_t m[6] = { 0 };
+    esp_read_mac(m, ESP_MAC_WIFI_STA);
+    char host[16];
+    snprintf(host, sizeof(host), "muse-%02x%02x%02x", m[3], m[4], m[5]);
+    err = mdns_hostname_set(host);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "no .local name: %s", esp_err_to_name(err));
+        mdns_free();
+        return;
+    }
+    snprintf(s_host, sizeof(s_host), "%s.local", host);
+    ESP_LOGI(TAG, "named %s", s_host);
+}
+
+static void name_down(void)
+{
+    if (s_host[0]) {
+        mdns_free();
+        s_host[0] = '\0';
+    }
+}
+
 static int listen_socket(void)
 {
     int s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -208,6 +282,12 @@ static int serve(int lsock)
         if (send_all(sock, ok, sizeof(ok) - 1)) {
             return sock;
         }
+    } else if (!diff && !strncmp(rest, "/h ", 3)) {
+        /* The name, for the page; open to its other address, so a page there can try it (it knows the key). */
+        char ok[192];
+        int n = snprintf(ok, sizeof(ok), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\n"
+                         "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n%s", s_host);
+        send_all(sock, ok, (size_t)n);
     } else if (!diff && *rest == ' ') {
         static const char ok[] = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n"
                                  "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n";
@@ -242,7 +322,8 @@ static bool readable(int sock, int wait_ms)
     return select(sock + 1, &rd, NULL, NULL, &tv) > 0;
 }
 
-/* Never ends and never maps flash: its stack is in PSRAM. */
+/* Never ends and never maps flash: its stack is in PSRAM (its NVS write is
+ * fine there: the option needs code running from PSRAM). */
 static void server_task(void *arg)
 {
     slot_t *out = arg;
@@ -257,13 +338,22 @@ static void server_task(void *arg)
                 close(lsock);
                 lsock = -1;
             }
+            name_down();
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        if (atomic_load(&s_new_key)) {
+            hang_up(&sock, "a new link");
+        }
+        if (!have_key()) {
+            vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
         if (lsock < 0 && (lsock = listen_socket()) < 0) {
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
+        name_up();
         if (sock >= 0) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
         }
@@ -323,13 +413,6 @@ static bool start(void)
     if (s_task) {
         return true;
     }
-    uint8_t key[16];
-    if (!secure_random(key, sizeof(key))) {   /* refused with the radio off */
-        return false;
-    }
-    for (size_t i = 0; i < sizeof(key); i++) {
-        snprintf(s_key + 2 * i, 3, "%02x", key[i]);
-    }
     if (!s_lock) {
         s_lock = xSemaphoreCreateMutex();
     }
@@ -341,42 +424,100 @@ static bool start(void)
                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS;
 }
 
-static void report(void)
+static void turn(bool on)
 {
-    if (!atomic_load(&s_on)) {
-        printf("@lan.audio off\n");
+    if (on && !start()) {
+        ESP_LOGE(TAG, "no memory to start");
         return;
     }
+    atomic_store(&s_on, on);
+    if (s_task) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+void muse_lan_audio_init(void)
+{
+    uint8_t on = 0;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+        return;   /* never turned on */
+    }
+    size_t n = sizeof(s_key);
+    if (nvs_get_str(h, "key", s_key, &n) != ESP_OK || n != sizeof(s_key)) {
+        s_key[0] = '\0';
+    }
+    nvs_get_u8(h, "on", &on);
+    nvs_close(h);
+    if (on) {
+        turn(true);
+    }
+}
+
+bool muse_lan_audio_on(void)
+{
+    return atomic_load(&s_on);
+}
+
+void muse_lan_audio_set_on(bool on)
+{
+    turn(on);
+    on = atomic_load(&s_on);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        if (nvs_set_u8(h, "on", on) == ESP_OK) {
+            nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+}
+
+void muse_lan_audio_new_link(void)
+{
+    if (atomic_load(&s_on)) {
+        atomic_store(&s_new_key, true);
+        xTaskNotifyGive(s_task);
+    }
+}
+
+bool muse_lan_audio_listening(void)
+{
+    return atomic_load(&s_listening);
+}
+
+bool muse_lan_audio_url(char *out, size_t cap)
+{
     esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
     esp_netif_ip_info_t ip = { 0 };
-    if (!sta || esp_netif_get_ip_info(sta, &ip) != ESP_OK || !ip.ip.addr) {
-        printf("@lan.audio on, no Wi-Fi yet\n");
-        return;
+    if (!s_lock || atomic_load(&s_new_key) || !sta || esp_netif_get_ip_info(sta, &ip) != ESP_OK || !ip.ip.addr) {
+        return false;
     }
-    printf("@lan.audio http://" IPSTR ":%d/%s%s%s\n", IP2STR(&ip.ip), PORT, s_key,
-           atomic_load(&s_both) ? " (speaker too)" : "", atomic_load(&s_listening) ? " (listening)" : "");
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    bool ok = s_key[0] != '\0';
+    snprintf(out, cap, "http://" IPSTR ":%d/%s", IP2STR(&ip.ip), PORT, s_key);
+    xSemaphoreGive(s_lock);
+    return ok;
 }
 
 bool muse_lan_audio_console(const char *line)
 {
     if (!strcmp(line, "lan.audio=1") || !strcmp(line, "lan.audio=both")) {
-        if (!start()) {
-            printf("@lan.audio can't start (Wi-Fi off, or no memory)\n");
-            fflush(stdout);
-            return true;
-        }
         atomic_store(&s_both, line[10] == 'b');
-        atomic_store(&s_on, true);
-        xTaskNotifyGive(s_task);
+        muse_lan_audio_set_on(true);
     } else if (!strcmp(line, "lan.audio=0")) {
-        atomic_store(&s_on, false);
-        if (s_task) {
-            xTaskNotifyGive(s_task);
-        }
+        muse_lan_audio_set_on(false);
     } else if (strcmp(line, "lan.audio?") != 0) {
         return false;
     }
-    report();
+    char url[MUSE_LAN_AUDIO_URL_MAX];
+    if (!atomic_load(&s_on)) {
+        printf("@lan.audio off\n");
+    } else if (!muse_lan_audio_url(url, sizeof(url))) {
+        printf("@lan.audio on, no address yet\n");
+    } else {
+        printf("@lan.audio %s%s%s\n", url, atomic_load(&s_both) ? " (speaker too)" : "",
+               atomic_load(&s_listening) ? " (listening)" : "");
+    }
     fflush(stdout);
     return true;
 }
