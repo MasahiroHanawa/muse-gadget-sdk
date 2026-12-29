@@ -23,3 +23,7 @@ CONFIG_MUSE_REALTIME_VOICE=y
 # With the wake word built in, "Hey Muse" asks for a call instead of a voice
 # note, so Muse answers aloud. Without it this does nothing.
 CONFIG_MUSE_WAKEWORD_STARTS_CALL=y
+# A received packet leaves the Wi-Fi driver's few receive buffers at once. Uncopied, it keeps one until the session has
+# read it: a call's audio goes on coming while the session waits to send, and with every buffer held nothing is
+# received any more, the acknowledgement it waits for included, until the connection is given up (15 s).
+CONFIG_LWIP_L2_TO_L3_COPY=y
