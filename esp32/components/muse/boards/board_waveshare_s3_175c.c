@@ -405,6 +405,8 @@ static const muse_board_t s_board = {
     .i2s_dma_desc = MUSE_AUDIO_DMA_LIVE_DESC,   /* the channels as audio_init makes them */
     .i2s_dma_frames = MUSE_AUDIO_DMA_LIVE_FRAMES,
     .i2s_ready_at_init = true,   /* audio_init: 16-bit stereo, the DMA sizes above, as muse_audio opens */
+    .speaker_speech_chain = true,   /* replies and sounds through muse_spk_dsp: a small speaker, speech made louder */
+    .speaker_dsp_hpf_hz = 300.0f,
     /* set_mic_gain's 100 (ES7210): the tuned gain, 30 dB, until this board's
      * 30 cm speech clip check is measured; then raised to the measured ceiling. */
     .mic_gain_speech_max_db = MUSE_MIC_GAIN_TUNED,
