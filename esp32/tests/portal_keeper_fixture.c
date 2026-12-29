@@ -28,6 +28,7 @@
 #define KEEP_RELOAD 8
 #define KEEP_WIFI 16
 #define KEEP_PROXY 32
+#define KEEP_JOIN 64
 #define STACK_MONITOR_INIT 0
 #define MUSE_SSID_MAX 32
 #define MUSE_PASS_MAX 64
@@ -45,9 +46,9 @@ enum { APP_WIFI_JOINED, APP_WIFI_NOT_NEARBY, APP_WIFI_FAILED, APP_WIFI_BUSY };
 typedef int app_wifi_join_t;
 
 static int s_lock, s_ready;
-static char s_ssid[MUSE_SSID_MAX + 1], s_pass[MUSE_PASS_MAX + 1], s_fail[40];
+static char s_ssid[MUSE_SSID_MAX + 1], s_pass[MUSE_PASS_MAX + 1], s_want[MUSE_SSID_MAX + 1], s_fail[40];
 static uint32_t s_creds_gen;
-static bool s_linked, s_joining, s_nap, s_editing, s_chosen, s_away, s_scanning;
+static bool s_unsaved, s_linked, s_joining, s_nap, s_editing, s_chosen, s_away, s_scanning;
 static unsigned s_edit_setup_gen;
 static saved_net_t s_saved[MUSE_WIFI_SAVED_MAX];
 static int s_saved_count, s_ap_count;
@@ -83,6 +84,7 @@ static void app_wifi_set_credentials(const char *ssid, const char *pass, bool hi
     strlcpy(nvs_ssid, ssid, sizeof(nvs_ssid));
     strlcpy(nvs_pass, pass, sizeof(nvs_pass));
 }
+static bool app_wifi_choose(const char *ssid) { (void)ssid; return true; }
 static bool app_wifi_forget(const char *ssid) { (void)ssid; return true; }
 static bool wifi_mgr_cached_scan_has(const char *ssid) { (void)ssid; return false; }
 static int esp_wifi_sta_get_ap_info(wifi_ap_record_t *ap) {
